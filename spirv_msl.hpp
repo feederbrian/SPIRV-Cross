@@ -826,6 +826,12 @@ public:
 		// so it can be enabled only when the bug is present.
 		bool sample_dref_lod_array_as_grad = false;
 
+		// If set, Lod operands to OpImageSample*DrefExplicitLod for cube depth images
+		// will be rounded to the nearest mip before passing level(). This is narrower
+		// than the depth-array gradient workaround and only affects depth-cube compare
+		// LOD lowering.
+		bool sample_dref_lod_cube_as_nearest_level = false;
+
 		// AppGL fork: true types a resource the shader uses with a depth comparison as a depth texture
 		// (depth2d<T>, depthcube<T>, ...) and calls the comparison on it directly; false declares every
 		// sampled resource as its plain texture type and casts it with spvDepthCast() at each Dref call.
