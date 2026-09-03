@@ -1673,6 +1673,9 @@ protected:
 	std::unordered_set<uint32_t> location_inputs_in_use_fallback;
 	std::unordered_set<uint32_t> location_outputs_in_use;
 	std::unordered_set<uint32_t> location_outputs_in_use_fallback;
+	// [appgl-local] texel-pointer id -> MSL residency predicate for emulated
+	// multisample storage-image atomics; consumed by emit_atomic_func_op.
+	std::unordered_map<uint32_t, std::string> appgl_image_atomic_residency;
 	std::unordered_map<uint32_t, uint32_t> fragment_output_components;
 	std::unordered_map<uint32_t, uint32_t> builtin_to_automatic_input_location;
 	std::unordered_map<uint32_t, uint32_t> builtin_to_automatic_output_location;

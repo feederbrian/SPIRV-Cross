@@ -12538,7 +12538,51 @@ void CompilerMSL::emit_instruction(const Instruction &instruction)
 			// carries its layer-face in .z -- so nothing reaches the trailing fall-through
 			// except the genuinely scalar non-arrayed 1D case, which needs no lowering.
 			uint32_t coord_components = expression_type(ops[3]).vecsize;
-			if (coord_components == 2)
+			// [appgl-local] A multisample storage image is emulated through a sample-as-layer
+			// sidecar (the layout OpImageRead/OpImageWrite already use), so the atomic's
+			// linear cell must carry the sample -- otherwise every sample of a texel shares
+			// one cell and sample 1 observes sample 0's write. And ARB_sparse_texture2 requires
+			// an atomic on an uncommitted texel to return 0 and have no effect, so the atomic
+			// is guarded on the real sparse texture, appgl_ms_storage_sparse_<slot> (bound at
+			// slot+96 by the runtime, injected by the marker below) -- never on the sidecar
+			// view, which always reads resident. Mirrors the OpImageRead sidecar path exactly.
+			auto &appgl_img_type = expression_type(ops[2]);
+			const bool appgl_ms_atomic =
+			    get_execution_model() == ExecutionModelGLCompute &&
+			    appgl_img_type.basetype == SPIRType::Image &&
+			    appgl_img_type.image.sampled == 2 &&
+			    appgl_img_type.image.ms &&
+			    appgl_img_type.image.dim == Dim2D &&
+			    instruction.length >= 5 && ops[4] != 0;
+			if (appgl_ms_atomic)
+			{
+				auto &coord_type = expression_type(ops[3]);
+				const bool coord_is_fp = type_is_floating_point(coord_type);
+				string xy = coord;
+				if (coord_type.vecsize > 2)
+					xy = enclose_expression(coord) + ".xy";
+				string tex_coords = "uint2(" + round_fp_tex_coords(xy, coord_is_fp) + ")";
+				string sample_expr = "uint(" + to_unpacked_expression(ops[4]) + ")";
+				string slice_expr = sample_expr;
+				string residency_args = tex_coords + ", " + sample_expr;
+				uint32_t resource_index = get_automatic_msl_resource_binding(var->self);
+				if (appgl_img_type.image.arrayed)
+				{
+					string layer = "uint(" +
+					    round_fp_tex_coords(to_extract_component_expression(ops[3], 2), coord_is_fp) + ")";
+					slice_expr = join("((", layer, " * appgl_ms_storage_image_samples[", resource_index,
+					                  "]) + ", sample_expr, ")");
+					residency_args = tex_coords + ", " + layer + ", " + sample_expr;
+				}
+				statement("// APPGL_MS_STORAGE_SPARSE_RESIDENCY_SLOT_", resource_index,
+				          "_ARRAY_", appgl_img_type.image.arrayed ? 1 : 0);
+				appgl_image_atomic_residency[id] = join("appgl_ms_storage_sparse_", resource_index,
+				                                        ".sparse_read(", residency_args, ").resident()");
+				coord = join("spvImage3DAtomicCoord(uint3(", tex_coords, ", ", slice_expr, "), ",
+				             to_expression(ops[2]), ")");
+				inherit_expression_dependencies(id, ops[4]);
+			}
+			else if (coord_components == 2)
 			{
 				coord = join("spvImage2DAtomicCoord(", coord, ", ", to_expression(ops[2]), ")");
 			}
@@ -14797,6 +14841,12 @@ void CompilerMSL::emit_atomic_func_op(uint32_t result_type, uint32_t result_id, 
 
 	bool is_atomic_compare_exchange_strong = op1_is_pointer && op1;
 
+	// [appgl-local] residency guard recorded by the OpImageTexelPointer lowering for
+	// emulated multisample storage-image atomics; the pointer operand IS that id.
+	const auto appgl_res_it = appgl_image_atomic_residency.find(obj);
+	const bool appgl_guard = !use_native_image_atomic && appgl_res_it != appgl_image_atomic_residency.end();
+	const string appgl_pred = appgl_guard ? appgl_res_it->second : string();
+
 	bool check_discard = opcode != OpAtomicLoad && needs_frag_discard_checks() &&
 	                     ptr_type.storage != StorageClassWorkgroup;
 
@@ -14974,6 +15024,12 @@ void CompilerMSL::emit_atomic_func_op(uint32_t result_type, uint32_t result_id, 
 				emit_uninitialized_temporary_expression(vec4_temporary_id + 1, vec4_temporary_id);
 		}
 
+		if (appgl_guard)
+		{
+			statement(to_expression(result_id), " = ", type_to_glsl(get<SPIRType>(result_type)), "(0);");
+			statement("if (", appgl_pred, ")");
+			begin_scope();
+		}
 		statement("do");
 		begin_scope();
 
@@ -14992,6 +15048,8 @@ void CompilerMSL::emit_atomic_func_op(uint32_t result_type, uint32_t result_id, 
 		end_scope_decl(join("while (!", exp, " && ", scalar_expression, " == ", to_enclosed_unpacked_expression(op1), ")"));
 		if (vec4_temporary_id)
 			statement(to_expression(result_id), " = ", scalar_expression, ";");
+		if (appgl_guard)
+			end_scope();
 
 		// Vulkan: (section 9.29: ...  and values returned by atomic instructions in helper invocations are undefined)
 		if (check_discard)
@@ -15065,8 +15123,13 @@ void CompilerMSL::emit_atomic_func_op(uint32_t result_type, uint32_t result_id, 
 		if (expected_type != type.basetype)
 			exp = bitcast_expression(type, expected_type, exp);
 
+		if (appgl_guard && strcmp(op, "atomic_store") != 0)
+			exp = join("(", appgl_pred, " ? ", exp, " : ", type_to_glsl(get<SPIRType>(result_type)), "(0))");
+
 		if (strcmp(op, "atomic_store") != 0)
 			emit_op(result_type, result_id, exp, false);
+		else if (appgl_guard)
+			statement("if (", appgl_pred, ") { ", exp, "; }");
 		else
 			statement(exp, ";");
 	}
