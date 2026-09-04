@@ -1174,6 +1174,7 @@ protected:
 		SPVFuncImplFindSMsb,
 		SPVFuncImplFindUMsb,
 		SPVFuncImplSSign,
+		SPVFuncImplAsinh, // [appgl-local]
 		SPVFuncImplArrayCopy,
 		SPVFuncImplArrayCopyMultidim,
 		SPVFuncImplArrayCopyExtendedSrc,
