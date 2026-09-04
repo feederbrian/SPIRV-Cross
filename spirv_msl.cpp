@@ -8410,6 +8410,25 @@ void CompilerMSL::emit_custom_functions()
 			statement("");
 			break;
 
+		case SPVFuncImplAsinh:
+			// [appgl-local] Metal's asinh is not sign-symmetric: asinh(-1e10) is not finite while
+			// asinh(1e10) is (log(x + sqrt(x*x + 1)) cancels for large negative x). Evaluate on
+			// |x| and restore the sign; a series below 1/8 avoids log(1 + eps) cancellation and
+			// the large branch avoids x*x overflow (its threshold also keeps half types finite).
+			statement("// Implementation of the GLSL asinh() function (sign-symmetric, overflow-free)");
+			statement("template<typename T>");
+			statement("inline T spvAsinh(T x)");
+			begin_scope();
+			statement("T ax = abs(x);");
+			statement("T x2 = ax * ax;");
+			statement("T r = log(ax + sqrt(x2 + T(1)));");
+			statement("r = select(r, log(ax) + T(0.69314718) + T(0.25) / x2, ax > T(128));");
+			statement("r = select(r, ax * (T(1) + x2 * (T(-0.16666667) + x2 * T(0.075))), ax < T(0.125));");
+			statement("return copysign(r, x);");
+			end_scope();
+			statement("");
+			break;
+
 		case SPVFuncImplSSign:
 			statement("// Implementation of the GLSL sign() function for integer types");
 			statement("template<typename T, typename E = typename enable_if<is_integral<T>::value>::type>");
@@ -15298,6 +15317,10 @@ void CompilerMSL::emit_glsl_op(uint32_t result_type, uint32_t id, uint32_t eop, 
 		}
 		else
 			emit_unary_func_op(result_type, id, args[0], "precise::tanh");
+		break;
+	case GLSLstd450Asinh:
+		// [appgl-local] see SPVFuncImplAsinh; the MSL library asinh loses large negative arguments.
+		emit_unary_func_op(result_type, id, args[0], "spvAsinh");
 		break;
 	case GLSLstd450Atan2:
 		if (restype.basetype == SPIRType::Half)
@@ -23954,6 +23977,8 @@ CompilerMSL::SPVFuncImpl CompilerMSL::OpCodePreprocessor::get_spv_func_impl(Op o
 				return SPVFuncImplFindUMsb;
 			case GLSLstd450SSign:
 				return SPVFuncImplSSign;
+			case GLSLstd450Asinh: // [appgl-local]
+				return SPVFuncImplAsinh;
 			case GLSLstd450Reflect:
 			{
 				auto &type = get<SPIRType>(args[0]);
