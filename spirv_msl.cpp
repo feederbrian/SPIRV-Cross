@@ -12240,12 +12240,23 @@ void CompilerMSL::emit_instruction(const Instruction &instruction)
 
 	case OpLogicalNotEqual:
 	case OpFOrdNotEqual:
-		// TODO: Should probably negate the == result here.
-		// Typically OrdNotEqual comes from GLSL which itself does not really specify what
-		// happens with NaN.
-		// Consider fixing this if we run into real issues.
 		if (opcode == OpFOrdNotEqual && appgl_fp64_emulation_enabled_for_type(expression_type(ops[2])))
 			MSL_BFOP(appgl_df64_ne);
+		else if (opcode == OpFOrdNotEqual)
+		{
+			// Metal's != is unordered: true when either side is NaN. The ordered
+			// form must be false there, so guard it the way the OpFUnord* cases
+			// guard theirs, with the sense inverted. glslang emits the unordered
+			// opcode for GLSL, so this reaches only SPIR-V that asks for it.
+			uint32_t result_type = ops[0], id = ops[1], op0 = ops[2], op1 = ops[3];
+			bool forward = should_forward(op0) && should_forward(op1);
+			emit_op(result_type, id,
+			        join("(!isunordered(", to_enclosed_unpacked_expression(op0), ", ", to_enclosed_unpacked_expression(op1),
+			             ") && ", to_enclosed_unpacked_expression(op0), " != ", to_enclosed_unpacked_expression(op1), ")"),
+			        forward);
+			inherit_expression_dependencies(id, op0);
+			inherit_expression_dependencies(id, op1);
+		}
 		else
 			MSL_BOP(!=);
 		break;
