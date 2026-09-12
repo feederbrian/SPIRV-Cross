@@ -3723,12 +3723,15 @@ void CompilerMSL::add_composite_member_variable_to_interface_block(StorageClass 
 		bool has_var_loc_decor = has_decoration(var.self, DecorationLocation);
 		uint32_t orig_vecsize = UINT32_MAX;
 
-		// If we haven't established a location base yet, do so here.
-		if (location == UINT32_MAX)
+		// A member's own Location decoration is authoritative: it restarts the
+		// running location even after a previous member established one
+		// (`layout(location = 2) vec4 c; vec4 d; layout(location = 0) vec4 a;`
+		// puts a at 0, not after d). Otherwise establish the base here once.
+		if (has_member_loc_decor)
+			ir_location = get_member_decoration(var_type.self, mbr_idx, DecorationLocation);
+		else if (location == UINT32_MAX)
 		{
-			if (has_member_loc_decor)
-				ir_location = get_member_decoration(var_type.self, mbr_idx, DecorationLocation);
-			else if (has_var_loc_decor)
+			if (has_var_loc_decor)
 				ir_location = get_accumulated_member_location(var, mbr_idx, meta.strip_array);
 			else if (is_builtin)
 			{
@@ -3744,7 +3747,7 @@ void CompilerMSL::add_composite_member_variable_to_interface_block(StorageClass 
 		// the nested structures will have consecutive location values. At this point,
 		// we've recursively tunnelled into structs, arrays, and matrices, and are
 		// down to a single location for each member now.
-		if (location == UINT32_MAX && ir_location != UINT32_MAX)
+		if (ir_location != UINT32_MAX && (location == UINT32_MAX || has_member_loc_decor))
 			location = ir_location + i;
 
 		if (storage == StorageClassInput && (has_member_loc_decor || has_var_loc_decor))
@@ -3915,7 +3918,9 @@ void CompilerMSL::add_plain_member_variable_to_interface_block(StorageClass stor
 	// the nested structures will have consecutive location values. At this point,
 	// we've recursively tunnelled into structs, arrays, and matrices, and are
 	// down to a single location for each member now.
-	if (location == UINT32_MAX && ir_location != UINT32_MAX)
+	// A member's own Location decoration restarts the running location (see the
+	// composite variant above); otherwise the first located member sets the base.
+	if (ir_location != UINT32_MAX && (location == UINT32_MAX || has_member_loc_decor))
 		location = ir_location;
 
 	if (storage == StorageClassInput && (has_member_loc_decor || has_var_loc_decor))
