@@ -3659,6 +3659,8 @@ void CompilerMSL::add_composite_member_variable_to_interface_block(StorageClass 
 	bool mbr_is_array_of_matrix = false;
 	uint32_t mbr_array_matrix_columns = 0;
 	uint32_t elem_cnt = 1;
+	// Array dimensions of the member, innermost-first (SPIRType::array order); used when it has more than one.
+	SmallVector<uint32_t> mbr_array_dims;
 	if (is_matrix(mbr_type))
 	{
 		if (is_array(mbr_type))
@@ -3677,11 +3679,16 @@ void CompilerMSL::add_composite_member_variable_to_interface_block(StorageClass 
 	}
 	else if (is_array(mbr_type))
 	{
-		if (mbr_type.array.size() != 1)
-			SPIRV_CROSS_THROW("MSL cannot emit arrays-of-arrays in input and output variables.");
-
+		// AppGL: flatten an array of arrays the way add_composite_variable_to_interface_block flattens a
+		// top-level one — one interface member per element, in declaration order.
 		mbr_is_indexable = true;
-		elem_cnt = to_array_size_literal(mbr_type);
+		elem_cnt = 1;
+		for (uint32_t d = 0; d < uint32_t(mbr_type.array.size()); d++)
+		{
+			uint32_t n = to_array_size_literal(mbr_type, d);
+			mbr_array_dims.push_back(n);
+			elem_cnt *= n;
+		}
 	}
 
 	auto *usable_type = &mbr_type;
@@ -3692,6 +3699,22 @@ void CompilerMSL::add_composite_member_variable_to_interface_block(StorageClass 
 	auto member_flat_index_expr = [&](uint32_t idx) -> string {
 		if (mbr_is_array_of_matrix)
 			return join("[", idx / mbr_array_matrix_columns, "][", idx % mbr_array_matrix_columns, "]");
+		if (mbr_array_dims.size() > 1)
+		{
+			// Decompose innermost-first, emit outermost-first: [outer][...][inner].
+			SmallVector<uint32_t> subs;
+			uint32_t rest = idx;
+			for (uint32_t d = 0; d < uint32_t(mbr_array_dims.size()); d++)
+			{
+				uint32_t n = mbr_array_dims[d] ? mbr_array_dims[d] : 1u;
+				subs.push_back(rest % n);
+				rest /= n;
+			}
+			string expr;
+			for (size_t k = subs.size(); k-- > 0;)
+				expr += join("[", subs[k], "]");
+			return expr;
+		}
 		return mbr_is_indexable ? join("[", idx, "]") : "";
 	};
 
@@ -4396,6 +4419,8 @@ void CompilerMSL::add_variable_to_interface_block(StorageClass storage, const st
 			uint32_t location = UINT32_MAX;
 			uint32_t var_mbr_idx = 0;
 			uint32_t elem_cnt = 1;
+			// Array dimensions of the struct variable, innermost-first; used when it has more than one.
+			SmallVector<uint32_t> var_array_dims;
 			if (is_matrix(var_type))
 			{
 				if (is_array(var_type))
@@ -4405,10 +4430,13 @@ void CompilerMSL::add_variable_to_interface_block(StorageClass storage, const st
 			}
 			else if (is_array(var_type))
 			{
-				if (var_type.array.size() != 1)
-					SPIRV_CROSS_THROW("MSL cannot emit arrays-of-arrays in input and output variables.");
-
-				elem_cnt = to_array_size_literal(var_type);
+				// AppGL: an array of arrays of structs flattens one element at a time, like a 1-D one.
+				for (uint32_t d = 0; d < uint32_t(var_type.array.size()); d++)
+				{
+					uint32_t n = to_array_size_literal(var_type, d);
+					var_array_dims.push_back(n);
+					elem_cnt *= n;
+				}
 			}
 
 			for (uint32_t elem_idx = 0; elem_idx < elem_cnt; elem_idx++)
@@ -4501,7 +4529,22 @@ void CompilerMSL::add_variable_to_interface_block(StorageClass storage, const st
 						if (elem_cnt > 1)
 						{
 							mbr_name_qual += join("_", elem_idx);
-							var_chain_qual += join("[", elem_idx, "]");
+							if (var_array_dims.size() > 1)
+							{
+								// Decompose innermost-first, emit outermost-first: [outer][...][inner].
+								SmallVector<uint32_t> subs;
+								uint32_t rest = elem_idx;
+								for (uint32_t d = 0; d < uint32_t(var_array_dims.size()); d++)
+								{
+									uint32_t n = var_array_dims[d] ? var_array_dims[d] : 1u;
+									subs.push_back(rest % n);
+									rest /= n;
+								}
+								for (size_t k = subs.size(); k-- > 0;)
+									var_chain_qual += join("[", subs[k], "]");
+							}
+							else
+								var_chain_qual += join("[", elem_idx, "]");
 						}
 
 						if ((!is_builtin || attribute_load_store) && storage_is_stage_io && is_composite_type)
