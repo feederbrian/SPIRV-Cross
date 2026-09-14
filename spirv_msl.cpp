@@ -15563,6 +15563,11 @@ void CompilerMSL::emit_glsl_op(uint32_t result_type, uint32_t id, uint32_t eop, 
 			case GLSLstd450FMix:
 				emit_trinary_func_op(result_type, id, args[0], args[1], args[2], "appgl_df64_mix");
 				return;
+			case GLSLstd450Normalize:
+				// The df64 normalize overloads are global prelude functions; fast::normalize has none
+				// for a df64 struct, so the stock vector branch below would not compile.
+				emit_unary_func_op(result_type, id, args[0], "normalize");
+				return;
 			default:
 				break;
 			}
