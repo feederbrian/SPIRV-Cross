@@ -466,6 +466,11 @@ bool CompilerMSL::builtin_translates_to_nonarray(BuiltIn builtin) const
 	return (builtin == BuiltInSampleMask);
 }
 
+bool CompilerMSL::vector_type_can_swizzle(const SPIRType &type) const
+{
+	return !appgl_fp64_emulation_enabled_for_type(type);
+}
+
 void CompilerMSL::build_implicit_builtins()
 {
 	bool need_sample_pos = active_input_builtins.get(BuiltInSamplePosition);
