@@ -1349,6 +1349,11 @@ protected:
 	// Returns true for BuiltInSampleMask because gl_SampleMask[] is an array in SPIR-V, but [[sample_mask]] is a scalar in Metal.
 	bool builtin_translates_to_nonarray(BuiltIn builtin) const override;
 
+	// Returns false for a df64 vector: it is a struct with one member per component (appgl_df64x4 alone adds the
+	// contiguous views xy, zw and xyz), so a swizzle such as foo.xyyx names nothing and the vector has to be
+	// rebuilt from single components.
+	bool vector_type_can_swizzle(const SPIRType &type) const override;
+
 	std::string bitcast_glsl_op(const SPIRType &result_type, const SPIRType &argument_type) override;
 	bool emit_complex_bitcast(uint32_t result_id, uint32_t id, uint32_t op0) override;
 	bool skip_argument(uint32_t id) const override;

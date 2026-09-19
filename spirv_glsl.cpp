@@ -12471,6 +12471,30 @@ string CompilerGLSL::build_composite_combiner(uint32_t return_type, const uint32
 	bool can_apply_swizzle_opt = type.basetype != SPIRType::Struct && type.array.empty() && type.columns == 1 &&
 	                             type.op != OpTypeCooperativeMatrixKHR;
 	bool swizzle_optimization = false;
+	bool can_merge_run = true;
+
+	// A base whose vector type cannot swizzle only merges a run which names the whole vector in order,
+	// since that run collapses to the base itself. Any other run keeps its single-component accesses.
+	auto run_can_merge = [&](uint32_t first) -> bool {
+		auto *head = maybe_get<SPIRExpression>(elems[first]);
+		if (!head || !head->base_expression)
+			return true;
+
+		auto &base_type = expression_type(head->base_expression);
+		if (vector_type_can_swizzle(base_type))
+			return true;
+
+		uint32_t run = 0;
+		for (; first + run < length; run++)
+		{
+			auto *next = maybe_get<SPIRExpression>(elems[first + run]);
+			if (!next || next->base_expression != head->base_expression)
+				break;
+			if (run >= base_type.vecsize || next->expression != join(".", index_to_swizzle(run)))
+				return false;
+		}
+		return run == base_type.vecsize;
+	};
 
 	for (uint32_t i = 0; i < length; i++)
 	{
@@ -12478,7 +12502,7 @@ string CompilerGLSL::build_composite_combiner(uint32_t return_type, const uint32
 
 		// If we're merging another scalar which belongs to the same base
 		// object, just merge the swizzles to avoid triggering more than 1 expression read as much as possible!
-		if (can_apply_swizzle_opt && e && e->base_expression && e->base_expression == base)
+		if (can_apply_swizzle_opt && can_merge_run && e && e->base_expression && e->base_expression == base)
 		{
 			// Only supposed to be used for vector swizzle -> scalar.
 			assert(!e->expression.empty() && e->expression.front() == '.');
@@ -12508,7 +12532,9 @@ string CompilerGLSL::build_composite_combiner(uint32_t return_type, const uint32
 				// Case 2:
 				//  foo.xyz: Duplicate swizzle won't kick in.
 				//           If foo is vec3, we can remove xyz, giving just foo.
-				if (!remove_duplicate_swizzle(subop))
+				// A base which cannot swizzle only ever merges its whole vector, and its own expression has
+				// no swizzle to fold into, even where a member name is spelled like one.
+				if (!vector_type_can_swizzle(expression_type(base)) || !remove_duplicate_swizzle(subop))
 					remove_unity_swizzle(base, subop);
 
 				// Strips away redundant parens if we created them during component extraction.
@@ -12525,6 +12551,7 @@ string CompilerGLSL::build_composite_combiner(uint32_t return_type, const uint32
 			bool uses_buffer_offset =
 			    type.basetype == SPIRType::Struct && has_member_decoration(type.self, i, DecorationOffset);
 			subop = to_composite_constructor_expression(type, elems[i], uses_buffer_offset);
+			can_merge_run = can_apply_swizzle_opt && run_can_merge(i);
 		}
 
 		base = e ? e->base_expression : ID(0);
@@ -12535,7 +12562,7 @@ string CompilerGLSL::build_composite_combiner(uint32_t return_type, const uint32
 		if (backend.swizzle_is_function)
 			subop += "()";
 
-		if (!remove_duplicate_swizzle(subop))
+		if (!vector_type_can_swizzle(expression_type(base)) || !remove_duplicate_swizzle(subop))
 			remove_unity_swizzle(base, subop);
 		// Strips away redundant parens if we created them during component extraction.
 		strip_enclosed_expression(subop);
@@ -14029,6 +14056,10 @@ void CompilerGLSL::emit_instruction(const Instruction &instruction)
 
 		// Cannot use swizzles with packed expressions, force shuffle path.
 		if (!shuffle && has_extended_decoration(vec0, SPIRVCrossDecorationPhysicalTypePacked))
+			shuffle = true;
+
+		// Nor with a vector type which only exposes single components.
+		if (!shuffle && !vector_type_can_swizzle(type0))
 			shuffle = true;
 
 		// Long vector, force shuffle path since we cannot use swizzles.
@@ -18011,6 +18042,11 @@ bool CompilerGLSL::builtin_translates_to_nonarray(BuiltIn /*builtin*/) const
 bool CompilerGLSL::is_user_type_structured(uint32_t /*id*/) const
 {
 	return false; // GLSL itself does not have structured user type, but HLSL does with StructuredBuffer and RWStructuredBuffer resources.
+}
+
+bool CompilerGLSL::vector_type_can_swizzle(const SPIRType & /*type*/) const
+{
+	return true; // Every GLSL vector takes multi-component swizzles, but a backend may lower a vector to a type which does not.
 }
 
 bool CompilerGLSL::check_atomic_image(uint32_t id)
