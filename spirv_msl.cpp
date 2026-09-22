@@ -417,9 +417,29 @@ bool CompilerMSL::is_var_runtime_size_array(const SPIRVariable &var) const
 // Returns the size of the array of resources used by the variable with the specified type and id.
 // The size is first retrieved from the type, but in the case of runtime array sizing,
 // the size is retrieved from the resource binding added using add_msl_resource_binding().
+// Metal has no arrays of arrays of textures or samplers: an opaque resource declared with more than one
+// array dimension is declared as one array<T, N> of the product of its dimensions, its binding range is
+// that product, and every access chain into it selects an element by the row-major flat index.
+static bool msl_flattens_opaque_resource_array(const SPIRType &type)
+{
+	return type.array.size() > 1 &&
+	       (type.basetype == SPIRType::Image || type.basetype == SPIRType::SampledImage ||
+	        type.basetype == SPIRType::Sampler);
+}
+
+bool CompilerMSL::flatten_multidimensional_array(const SPIRType &type) const
+{
+	return CompilerGLSL::flatten_multidimensional_array(type) || msl_flattens_opaque_resource_array(type);
+}
+
 uint32_t CompilerMSL::get_resource_array_size(const SPIRType &type, uint32_t id) const
 {
 	uint32_t array_size = to_array_size_literal(type);
+	if (msl_flattens_opaque_resource_array(type))
+	{
+		for (uint32_t i = 0; i + 1 < uint32_t(type.array.size()); i++)
+			array_size *= to_array_size_literal(type, i);
+	}
 
 	if (id == 0)
 		return array_size;
@@ -21859,12 +21879,15 @@ std::string CompilerMSL::sampler_type(const SPIRType &type, uint32_t id, bool me
 		if (!msl_options.supports_msl_version(2))
 			SPIRV_CROSS_THROW("MSL 2.0 or greater is required for arrays of samplers.");
 
-		if (type.array.size() > 1)
-			SPIRV_CROSS_THROW("Arrays of arrays of samplers are not supported in MSL.");
+		// An array of arrays of samplers is declared as one flattened array; see flatten_multidimensional_array().
 
 		// Arrays of samplers in MSL must be declared with a special array<T, N> syntax ala C++11 std::array.
 		// If we have a runtime array, it could be a variable-count descriptor set binding.
-		auto &parent = get<SPIRType>(get_pointee_type(type).parent_type);
+		// A flattened array of arrays declares its innermost element type.
+		auto *parent_ptr = &get<SPIRType>(get_pointee_type(type).parent_type);
+		while (!parent_ptr->array.empty())
+			parent_ptr = &get<SPIRType>(parent_ptr->parent_type);
+		auto &parent = *parent_ptr;
 		uint32_t array_size = get_resource_array_size(type, id);
 
 		if (array_size == 0)
@@ -21914,12 +21937,15 @@ string CompilerMSL::image_type_glsl(const SPIRType &type, uint32_t id, bool memb
 				SPIRV_CROSS_THROW("MSL 2.0 or greater is required for arrays of textures.");
 		}
 
-		if (type.array.size() > 1)
-			SPIRV_CROSS_THROW("Arrays of arrays of textures are not supported in MSL.");
+		// An array of arrays of textures is declared as one flattened array; see flatten_multidimensional_array().
 
 		// Arrays of images in MSL must be declared with a special array<T, N> syntax ala C++11 std::array.
 		// If we have a runtime array, it could be a variable-count descriptor set binding.
-		auto &parent = get<SPIRType>(get_pointee_type(type).parent_type);
+		// A flattened array of arrays declares its innermost element type.
+		auto *parent_ptr = &get<SPIRType>(get_pointee_type(type).parent_type);
+		while (!parent_ptr->array.empty())
+			parent_ptr = &get<SPIRType>(parent_ptr->parent_type);
+		auto &parent = *parent_ptr;
 		uint32_t array_size = get_resource_array_size(type, id);
 
 		if (array_size == 0)
