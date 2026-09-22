@@ -595,6 +595,9 @@ protected:
 
 	// Allow Metal to use the array<T> template to make arrays a value type
 	virtual std::string type_to_array_glsl(const SPIRType &type, uint32_t variable_id);
+	// Whether this array type is declared, and indexed through an access chain, as a single flattened dimension.
+	// The GLSL backend answers with the flatten_multidimensional_arrays option; a backend can widen it per type.
+	virtual bool flatten_multidimensional_array(const SPIRType &type) const;
 	std::string to_array_size(const SPIRType &type, uint32_t index);
 	uint32_t to_array_size_literal(const SPIRType &type, uint32_t index) const;
 	uint32_t to_array_size_literal(const SPIRType &type) const;

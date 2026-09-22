@@ -1318,6 +1318,7 @@ protected:
 
 	// Allow Metal to use the array<T> template to make arrays a value type
 	std::string type_to_array_glsl(const SPIRType &type, uint32_t variable_id) override;
+	bool flatten_multidimensional_array(const SPIRType &type) const override;
 	std::string constant_op_expression(const SPIRConstantOp &cop) override;
 	std::string constant_expression_vector(const SPIRConstant &c, uint32_t vector) override;
 
