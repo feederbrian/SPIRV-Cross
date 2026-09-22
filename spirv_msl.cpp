@@ -4204,7 +4204,12 @@ void CompilerMSL::add_tess_level_input(const std::string &base_ref, const std::s
 	bool isolines = get_entry_point().flags.get(ExecutionModeIsolines);
 	uint32_t outer_count = isolines ? 2u : (triangles ? 3u : 4u);
 	uint32_t inner_count = isolines ? 0u : (triangles ? 1u : 2u);
-	uint32_t stride = outer_count + inner_count;
+	// The full-precision buffer holds one record of six levels per patch,
+	// four outer then two inner, for every domain: the control stage that
+	// writes it is translated without the domain, so its record is the
+	// same for all of them.
+	const uint32_t stride = 6u;
+	const uint32_t inner_base = 4u;
 	uint32_t var_self = var.self;
 
 	if (builtin == BuiltInTessLevelOuter)
@@ -4234,7 +4239,7 @@ void CompilerMSL::add_tess_level_input(const std::string &base_ref, const std::s
 				for (uint32_t i = 0; i < inner_count; ++i)
 					statement(var_name, "[", i, "] = spvTessLevelFull[",
 					          to_expression(builtin_primitive_id_id), " * ", stride, "u + ",
-					          outer_count, "u + ", i, "u];");
+					          inner_base, "u + ", i, "u];");
 				return;
 			}
 			if (triangles)
@@ -13558,11 +13563,13 @@ void CompilerMSL::emit_instruction(const Instruction &instruction)
 				BuiltIn bi = BuiltIn(get_decoration(target_var->self, DecorationBuiltIn));
 				if (bi == BuiltInTessLevelOuter || bi == BuiltInTessLevelInner)
 				{
-					bool isolines = get_entry_point().flags.get(ExecutionModeIsolines);
-					bool triangles = is_tessellating_triangles();
-					uint32_t outer_count = isolines ? 2u : (triangles ? 3u : 4u);
-					uint32_t inner_count = isolines ? 0u : (triangles ? 1u : 2u);
-					uint32_t stride = outer_count + inner_count;
+					// One record of six levels per patch, four outer then two
+					// inner, for every domain: the control stage is translated
+					// without the domain, and the evaluation stage reads the
+					// same record.
+					const uint32_t outer_count = 4u;
+					const uint32_t inner_count = 2u;
+					const uint32_t stride = outer_count + inner_count;
 
 					// Extract index from the resolved LHS expression.
 					std::string lhs = to_expression(ops[0]);
