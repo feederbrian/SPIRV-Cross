@@ -11198,10 +11198,12 @@ string CompilerGLSL::access_chain_internal(uint32_t base, const uint32_t *indice
 		else if (!type->array.empty() || type->op == OpTypeCooperativeVectorNV)
 		{
 			// If we are flattening multidimensional arrays, only create opening bracket on first
-			// array index.
-			if (flatten_multidimensional_array(*type) && !pending_array_enclose)
+			// array index. The decision is taken once at the outermost dimension of each array
+			// in the chain; an array reached later (a member of a flattened element) decides
+			// for itself, so a stale decision never bleeds into its subscripts.
+			if (!pending_array_enclose)
 			{
-				dimension_flatten = type->array.size() > 1;
+				dimension_flatten = flatten_multidimensional_array(*type) && type->array.size() > 1;
 				pending_array_enclose = dimension_flatten;
 				if (pending_array_enclose)
 					expr += "[";
