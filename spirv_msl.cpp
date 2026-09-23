@@ -417,25 +417,31 @@ bool CompilerMSL::is_var_runtime_size_array(const SPIRVariable &var) const
 // Returns the size of the array of resources used by the variable with the specified type and id.
 // The size is first retrieved from the type, but in the case of runtime array sizing,
 // the size is retrieved from the resource binding added using add_msl_resource_binding().
-// Metal has no arrays of arrays of textures or samplers: an opaque resource declared with more than one
-// array dimension is declared as one array<T, N> of the product of its dimensions, its binding range is
-// that product, and every access chain into it selects an element by the row-major flat index.
-static bool msl_flattens_opaque_resource_array(const SPIRType &type)
+// Metal has no arrays of arrays of textures, samplers or buffers: a resource declared with more than one
+// array dimension is declared as one flattened array of the product of its dimensions (array<T, N> for an
+// opaque resource, one buffer argument per element for a block), its binding range is that product, and
+// every access chain into it selects an element by the row-major flat index. A buffer is recognised by the
+// block decoration of its element type, so an array of arrays of plain structs inside a block keeps its shape.
+bool CompilerMSL::msl_flattens_resource_array(const SPIRType &type) const
 {
-	return type.array.size() > 1 &&
-	       (type.basetype == SPIRType::Image || type.basetype == SPIRType::SampledImage ||
-	        type.basetype == SPIRType::Sampler);
+	if (type.array.size() <= 1)
+		return false;
+	if (type.basetype == SPIRType::Image || type.basetype == SPIRType::SampledImage ||
+	    type.basetype == SPIRType::Sampler)
+		return true;
+	return type.basetype == SPIRType::Struct &&
+	       (has_decoration(type.self, DecorationBlock) || has_decoration(type.self, DecorationBufferBlock));
 }
 
 bool CompilerMSL::flatten_multidimensional_array(const SPIRType &type) const
 {
-	return CompilerGLSL::flatten_multidimensional_array(type) || msl_flattens_opaque_resource_array(type);
+	return CompilerGLSL::flatten_multidimensional_array(type) || msl_flattens_resource_array(type);
 }
 
 uint32_t CompilerMSL::get_resource_array_size(const SPIRType &type, uint32_t id) const
 {
 	uint32_t array_size = to_array_size_literal(type);
-	if (msl_flattens_opaque_resource_array(type))
+	if (msl_flattens_resource_array(type))
 	{
 		for (uint32_t i = 0; i + 1 < uint32_t(type.array.size()); i++)
 			array_size *= to_array_size_literal(type, i);
@@ -1865,8 +1871,12 @@ void CompilerMSL::emit_entry_point_declarations()
 		}
 		else if (!type.array.empty() && type.basetype == SPIRType::Struct)
 		{
-			// Emit only buffer arrays here.
-			statement(get_variable_address_space(var), " ", type_to_glsl(buffer_type), "* ",
+			// Emit only buffer arrays here. A flattened array of arrays of buffers points at the
+			// innermost element type; see flatten_multidimensional_array().
+			const SPIRType *element = &buffer_type;
+			while (msl_flattens_resource_array(type) && !element->array.empty())
+				element = &get<SPIRType>(element->parent_type);
+			statement(get_variable_address_space(var), " ", type_to_glsl(*element), "* ",
 			          to_restrict(var.self, true), name, "[] =");
 			begin_scope();
 			uint32_t array_size = get_resource_array_size(type, var.self);
@@ -19337,9 +19347,8 @@ void CompilerMSL::entry_point_args_discrete_descriptors(string &ep_args)
 
 			if (!type.array.empty())
 			{
-				if (type.array.size() > 1)
-					SPIRV_CROSS_THROW("Arrays of arrays of buffers are not supported.");
-
+				// An array of arrays of buffers is one flattened array of buffer arguments;
+				// see flatten_multidimensional_array().
 				is_using_builtin_array = true;
 				uint32_t array_size = get_resource_array_size(type, var_id);
 				for (uint32_t i = 0; i < array_size; ++i)
