@@ -11005,6 +11005,8 @@ string CompilerGLSL::access_chain_internal(uint32_t base, const uint32_t *indice
 	bool ptr_chain = (flags & ACCESS_CHAIN_PTR_CHAIN_BIT) != 0;
 	bool register_expression_read = (flags & ACCESS_CHAIN_SKIP_REGISTER_EXPRESSION_READ_BIT) == 0;
 	bool flatten_member_reference = (flags & ACCESS_CHAIN_FLATTEN_ALL_MEMBERS_BIT) != 0;
+	// The variable behind the chain, for a backend whose flattening decision depends on its storage class.
+	const SPIRVariable *chain_variable = maybe_get_backing_variable(base);
 
 	if (!chain_only)
 	{
@@ -11112,7 +11114,7 @@ string CompilerGLSL::access_chain_internal(uint32_t base, const uint32_t *indice
 			// Pointer chains
 			// If we are flattening multidimensional arrays, only create opening bracket on first
 			// array index.
-			if (flatten_multidimensional_array(*type))
+			if (flatten_multidimensional_array(*type, chain_variable))
 			{
 				dimension_flatten = type->array.size() >= 1;
 				pending_array_enclose = dimension_flatten;
@@ -11203,7 +11205,7 @@ string CompilerGLSL::access_chain_internal(uint32_t base, const uint32_t *indice
 			// for itself, so a stale decision never bleeds into its subscripts.
 			if (!pending_array_enclose)
 			{
-				dimension_flatten = flatten_multidimensional_array(*type) && type->array.size() > 1;
+				dimension_flatten = flatten_multidimensional_array(*type, chain_variable) && type->array.size() > 1;
 				pending_array_enclose = dimension_flatten;
 				if (pending_array_enclose)
 					expr += "[";
@@ -17440,12 +17442,12 @@ string CompilerGLSL::to_array_size(const SPIRType &type, uint32_t index)
 		return "";
 }
 
-bool CompilerGLSL::flatten_multidimensional_array(const SPIRType &) const
+bool CompilerGLSL::flatten_multidimensional_array(const SPIRType &, const SPIRVariable *) const
 {
 	return options.flatten_multidimensional_arrays;
 }
 
-string CompilerGLSL::type_to_array_glsl(const SPIRType &type, uint32_t)
+string CompilerGLSL::type_to_array_glsl(const SPIRType &type, uint32_t variable_id)
 {
 	if (type.pointer && type.storage == StorageClassPhysicalStorageBuffer && type.basetype != SPIRType::Struct)
 	{
@@ -17456,7 +17458,7 @@ string CompilerGLSL::type_to_array_glsl(const SPIRType &type, uint32_t)
 	if (type.array.empty())
 		return "";
 
-	if (flatten_multidimensional_array(type))
+	if (flatten_multidimensional_array(type, variable_id ? maybe_get<SPIRVariable>(variable_id) : nullptr))
 	{
 		string res;
 		res += "[";
