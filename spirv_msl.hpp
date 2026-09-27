@@ -1684,6 +1684,13 @@ protected:
 	// [appgl-local] texel-pointer id -> MSL residency predicate for emulated
 	// multisample storage-image atomics; consumed by emit_atomic_func_op.
 	std::unordered_map<uint32_t, std::string> appgl_image_atomic_residency;
+	// [appgl-local] storage-buffer variables that some atomic in the entry point's
+	// reachable code updates; a plain 32-bit int/uint load from one of them is
+	// emitted as an atomic read-modify-write of zero. Metal executes a load of an
+	// object inside a compare-exchange retry loop such that the dependent atomic in
+	// the success branch runs with wrong operands; a RMW read does not.
+	std::unordered_set<uint32_t> appgl_atomic_rmw_buffer_vars;
+	void appgl_note_atomic_buffer_pointer(uint32_t ptr);
 	std::unordered_map<uint32_t, uint32_t> fragment_output_components;
 	std::unordered_map<uint32_t, uint32_t> builtin_to_automatic_input_location;
 	std::unordered_map<uint32_t, uint32_t> builtin_to_automatic_output_location;

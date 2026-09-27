@@ -12007,10 +12007,30 @@ void CompilerMSL::emit_instruction(const Instruction &instruction)
 			}
 			else
 			{
-				// Sample mask input for Metal is not an array
-				if (is_sample_mask)
-					set_decoration(id, DecorationBuiltIn, BuiltInSampleMask);
-				CompilerGLSL::emit_instruction(instruction);
+				// [appgl-local] A 32-bit int/uint scalar of a storage buffer the shader also
+				// updates atomically is read through an atomic RMW of zero (see
+				// appgl_atomic_rmw_buffer_vars).
+				auto &appgl_load_type = get<SPIRType>(ops[0]);
+				const bool appgl_rmw_load =
+				    ptr_var && appgl_atomic_rmw_buffer_vars.count(ptr_var->self) != 0 &&
+				    (appgl_load_type.basetype == SPIRType::Int || appgl_load_type.basetype == SPIRType::UInt) &&
+				    appgl_load_type.width == 32 && appgl_load_type.vecsize == 1 && appgl_load_type.columns == 1 &&
+				    appgl_load_type.array.empty() && !appgl_load_type.pointer;
+				if (appgl_rmw_load)
+				{
+					std::string exp = join("atomic_fetch_add_explicit((", get_variable_address_space(*ptr_var), " atomic_",
+					                       type_to_glsl(appgl_load_type), "*)", to_enclosed_pointer_expression(ptr),
+					                       ", 0, memory_order_relaxed)");
+					emit_op(ops[0], id, exp, false);
+					flush_all_atomic_capable_variables();
+				}
+				else
+				{
+					// Sample mask input for Metal is not an array
+					if (is_sample_mask)
+						set_decoration(id, DecorationBuiltIn, BuiltInSampleMask);
+					CompilerGLSL::emit_instruction(instruction);
+				}
 			}
 		}
 		break;
@@ -15317,6 +15337,19 @@ void CompilerMSL::emit_atomic_func_op(uint32_t result_type, uint32_t result_id, 
 	}
 
 	flush_all_atomic_capable_variables();
+}
+
+// [appgl-local] Record the storage-buffer variable behind an atomic's pointer operand.
+void CompilerMSL::appgl_note_atomic_buffer_pointer(uint32_t ptr)
+{
+	auto *var = maybe_get_backing_variable(ptr);
+	if (!var)
+		return;
+	auto &var_type = get<SPIRType>(var->basetype);
+	const bool buffer_block = var->storage == StorageClassStorageBuffer ||
+	                          (var->storage == StorageClassUniform && has_decoration(var_type.self, DecorationBufferBlock));
+	if (buffer_block)
+		appgl_atomic_rmw_buffer_vars.insert(var->self);
 }
 
 // Metal only supports relaxed memory order for now
@@ -23880,13 +23913,17 @@ bool CompilerMSL::OpCodePreprocessor::handle(Op opcode, const uint32_t *args, ui
 			self.atomic_image_vars_emulated.insert(it->second);
 		}
 		else
+		{
 			check_resource_write(args[2]);
+			self.appgl_note_atomic_buffer_pointer(args[2]);
+		}
 		break;
 	}
 
 	case OpAtomicStore:
 	{
 		uses_atomics = true;
+		self.appgl_note_atomic_buffer_pointer(args[0]);
 		auto it = image_pointers_emulated.find(args[0]);
 		if (it != image_pointers_emulated.end())
 		{
