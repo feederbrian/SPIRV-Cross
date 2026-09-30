@@ -480,6 +480,14 @@ public:
 		// Runtime extension advertising remains owned by AppGL's FP64 module.
 		bool appgl_fp64_emulation = false;
 
+		// AppGL fork: carry 64-bit integer varyings between a vertex-style
+		// stage output and the fragment stage input as 32-bit uint words
+		// (uint2 per scalar, uint4 per 2-vector, a uint4 + uint2 / uint4 pair
+		// at two consecutive locations per 3- / 4-vector). Metal refuses
+		// long/ulong in stage IO; the words are bit-cast back in the fixup
+		// hooks, and a wide 64-bit integer vector spans two locations.
+		bool appgl_int64_stage_transport = false;
+
 		// AppGL fork addition (phase-3B-metal-tess-TF): when set, a
 		// tessellation evaluation shader is translated as a compute
 		// kernel rather than a `[[patch(...)]] vertex` function.
@@ -1496,6 +1504,14 @@ protected:
 	void fix_up_shader_inputs_outputs();
 
 	bool entry_point_is_vertex() const;
+	uint32_t type_to_location_count(const SPIRType &type) const override;
+	bool int64_stage_transport_applies(StorageClass storage, const SPIRType &type) const;
+	uint32_t int64_transport_word_type_id(uint32_t components);
+	void int64_transport_member(SPIRType &ib_type, uint32_t ib_mbr_idx, uint32_t vecsize, bool is_flat);
+	std::string int64_transport_store(const std::string &ib_var_ref, const std::string &mbr_name, SPIRType::BaseType base,
+	                                  uint32_t vecsize, const std::string &src);
+	std::string int64_transport_load(const std::string &ib_var_ref, const std::string &mbr_name, SPIRType::BaseType base,
+	                                 uint32_t vecsize, const std::string &dst);
 	bool entry_point_returns_stage_output() const;
 	bool entry_point_requires_const_device_buffers() const;
 	std::string func_type_decl(SPIRType &type);
