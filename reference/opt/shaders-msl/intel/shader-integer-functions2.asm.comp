@@ -25,7 +25,7 @@ kernel void main0(device foo& _4 [[buffer(0)]])
     _4.a = rhadd(_4.a, _4.b);
     _4.c = subsat(_4.c, _4.d);
     _4.a = subsat(_4.a, _4.b);
-    _4.c = int(short(_4.c)) * int(short(_4.d));
-    _4.a = uint(ushort(_4.a)) * uint(ushort(_4.b));
+    _4.c = int(uint(_4.c) * uint(short(_4.d)));
+    _4.a = _4.a * uint(ushort(_4.b));
 }
 

@@ -13918,24 +13918,31 @@ void CompilerMSL::emit_instruction(const Instruction &instruction)
 		break;
 
 	case OpIMul32x16INTEL:
-	{
-		uint32_t result_type = ops[0];
-		uint32_t id = ops[1];
-		uint32_t a = ops[2], b = ops[3];
-		bool forward = should_forward(a) && should_forward(b);
-		emit_op(result_type, id, join("int(short(", to_unpacked_expression(a), ")) * int(short(", to_unpacked_expression(b), "))"), forward);
-		inherit_expression_dependencies(id, a);
-		inherit_expression_dependencies(id, b);
-		break;
-	}
-
 	case OpUMul32x16INTEL:
 	{
+		// x * y where only the low 16 bits of y are used, sign-extended for the
+		// signed form and zero-extended for the unsigned one; x keeps all 32
+		// bits. The product wraps modulo 2^32 as OpIMul does, so it is taken in
+		// unsigned arithmetic. Scalars and vectors alike.
 		uint32_t result_type = ops[0];
 		uint32_t id = ops[1];
 		uint32_t a = ops[2], b = ops[3];
 		bool forward = should_forward(a) && should_forward(b);
-		emit_op(result_type, id, join("uint(ushort(", to_unpacked_expression(a), ")) * uint(ushort(", to_unpacked_expression(b), "))"), forward);
+		auto &type = get<SPIRType>(result_type);
+		SPIRType wide_type = type;
+		wide_type.basetype = SPIRType::UInt;
+		wide_type.width = 32;
+		SPIRType low_type = type;
+		low_type.basetype = opcode == OpIMul32x16INTEL ? SPIRType::Short : SPIRType::UShort;
+		low_type.width = 16;
+		auto wide = type_to_glsl(wide_type);
+		string lhs = expression_type(a).basetype == SPIRType::UInt ?
+		                      to_enclosed_unpacked_expression(a) :
+		                      join(wide, "(", to_unpacked_expression(a), ")");
+		string expr = join(lhs, " * ", wide, "(", type_to_glsl(low_type), "(", to_unpacked_expression(b), "))");
+		if (type.basetype != SPIRType::UInt)
+			expr = join(type_to_glsl(type), "(", expr, ")");
+		emit_op(result_type, id, expr, forward);
 		inherit_expression_dependencies(id, a);
 		inherit_expression_dependencies(id, b);
 		break;
