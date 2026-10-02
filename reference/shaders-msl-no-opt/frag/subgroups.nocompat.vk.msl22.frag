@@ -158,57 +158,22 @@ inline vec<long, N> spvSubgroupShuffle(vec<long, N> value, ushort lane)
 }
 
 template<typename T>
-inline T spvSubgroupShuffleXor(T value, ushort mask)
+inline T spvSubgroupShuffleXor(T value, uint mask, uint lane, uint size)
 {
-    return simd_shuffle_xor(value, mask);
-}
-
-template<>
-inline bool spvSubgroupShuffleXor(bool value, ushort mask)
-{
-    return !!simd_shuffle_xor((ushort)value, mask);
-}
-
-template<uint N>
-inline vec<bool, N> spvSubgroupShuffleXor(vec<bool, N> value, ushort mask)
-{
-    return (vec<bool, N>)simd_shuffle_xor((vec<ushort, N>)value, mask);
+    uint source = lane ^ mask;
+    return spvSubgroupShuffle(value, ushort(source < size ? source : lane));
 }
 
 template<typename T>
-inline T spvSubgroupShuffleUp(T value, ushort delta)
+inline T spvSubgroupShuffleUp(T value, uint delta, uint lane)
 {
-    return simd_shuffle_up(value, delta);
-}
-
-template<>
-inline bool spvSubgroupShuffleUp(bool value, ushort delta)
-{
-    return !!simd_shuffle_up((ushort)value, delta);
-}
-
-template<uint N>
-inline vec<bool, N> spvSubgroupShuffleUp(vec<bool, N> value, ushort delta)
-{
-    return (vec<bool, N>)simd_shuffle_up((vec<ushort, N>)value, delta);
+    return spvSubgroupShuffle(value, ushort(delta <= lane ? lane - delta : lane));
 }
 
 template<typename T>
-inline T spvSubgroupShuffleDown(T value, ushort delta)
+inline T spvSubgroupShuffleDown(T value, uint delta, uint lane, uint size)
 {
-    return simd_shuffle_down(value, delta);
-}
-
-template<>
-inline bool spvSubgroupShuffleDown(bool value, ushort delta)
-{
-    return !!simd_shuffle_down((ushort)value, delta);
-}
-
-template<uint N>
-inline vec<bool, N> spvSubgroupShuffleDown(vec<bool, N> value, ushort delta)
-{
-    return (vec<bool, N>)simd_shuffle_down((vec<ushort, N>)value, delta);
+    return spvSubgroupShuffle(value, ushort(delta < size - lane ? lane + delta : lane));
 }
 
 template<uint N, uint offset>
@@ -766,12 +731,12 @@ fragment main0_out main0(uint gl_SubgroupSize [[threads_per_simdgroup]], uint gl
     uint msb = spvSubgroupBallotFindMSB(ballot_value, gl_SubgroupSize);
     uint shuffled = spvSubgroupShuffle(10u, 8u);
     bool shuffled_bool = spvSubgroupShuffle(true, 9u);
-    uint shuffled_xor = spvSubgroupShuffleXor(30u, 8u);
-    bool shuffled_xor_bool = spvSubgroupShuffleXor(false, 9u);
-    uint shuffled_up = spvSubgroupShuffleUp(20u, 4u);
-    bool shuffled_up_bool = spvSubgroupShuffleUp(true, 4u);
-    uint shuffled_down = spvSubgroupShuffleDown(20u, 4u);
-    bool shuffled_down_bool = spvSubgroupShuffleDown(false, 4u);
+    uint shuffled_xor = spvSubgroupShuffleXor(30u, 8u, gl_SubgroupInvocationID, gl_SubgroupSize);
+    bool shuffled_xor_bool = spvSubgroupShuffleXor(false, 9u, gl_SubgroupInvocationID, gl_SubgroupSize);
+    uint shuffled_up = spvSubgroupShuffleUp(20u, 4u, gl_SubgroupInvocationID);
+    bool shuffled_up_bool = spvSubgroupShuffleUp(true, 4u, gl_SubgroupInvocationID);
+    uint shuffled_down = spvSubgroupShuffleDown(20u, 4u, gl_SubgroupInvocationID, gl_SubgroupSize);
+    bool shuffled_down_bool = spvSubgroupShuffleDown(false, 4u, gl_SubgroupInvocationID, gl_SubgroupSize);
     bool has_all = simd_all(true);
     bool has_any = simd_any(true);
     bool has_equal = spvSubgroupAllEqual(0);
