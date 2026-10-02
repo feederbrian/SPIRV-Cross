@@ -38,6 +38,36 @@ static const uint32_t k_unknown_location = ~0u;
 static const uint32_t k_unknown_component = ~0u;
 static const char *force_inline = "static inline __attribute__((always_inline))";
 
+// Whether the relative shuffles compute the lane they read from the
+// caller's lane index. The entry point must be able to declare that
+// index (the execution models and language versions builtin_qualifier()
+// accepts BuiltInSubgroupLocalInvocationId in), and SIMD-group functions
+// must be in use: quad-group mode keeps the group-wide quad shuffles.
+static bool msl_relative_shuffles_use_lane_index(ExecutionModel model, const CompilerMSL::Options &options)
+{
+	if (options.emulate_subgroups || options.use_quadgroup_operation())
+		return false;
+
+	switch (model)
+	{
+	case ExecutionModelFragment:
+		return options.supports_msl_version(2, 2);
+
+	case ExecutionModelKernel:
+	case ExecutionModelGLCompute:
+	case ExecutionModelTaskEXT:
+	case ExecutionModelMeshEXT:
+	case ExecutionModelTessellationControl:
+		return options.supports_msl_version(2);
+
+	case ExecutionModelVertex:
+		return options.vertex_for_tessellation && options.supports_msl_version(2);
+
+	default:
+		return false;
+	}
+}
+
 CompilerMSL::CompilerMSL(std::vector<uint32_t> spirv_)
     : CompilerGLSL(std::move(spirv_))
 {
@@ -2618,6 +2648,21 @@ void CompilerMSL::extract_global_variables_from_function(uint32_t func_id, std::
 				if (i.length > 5)
 					added_arg_ids.insert(static_cast<Scope>(evaluate_constant_u32(ops[2])) == ScopeSubgroup
 						? builtin_subgroup_invocation_id_id : builtin_local_invocation_index_id);
+				break;
+			}
+
+			case OpGroupNonUniformShuffleXor:
+			case OpGroupNonUniformShuffleUp:
+			case OpGroupNonUniformShuffleDown:
+			{
+				// The relative shuffles read the caller's lane index, and Xor and
+				// Down also the sub-group size (emit_subgroup_op).
+				if (msl_relative_shuffles_use_lane_index(get_execution_model(), msl_options))
+				{
+					added_arg_ids.insert(builtin_subgroup_invocation_id_id);
+					if (op != OpGroupNonUniformShuffleUp)
+						added_arg_ids.insert(builtin_subgroup_size_id);
+				}
 				break;
 			}
 
@@ -8815,6 +8860,15 @@ void CompilerMSL::emit_custom_functions()
 		spv_function_implementations.insert(SPVFuncImplGetSwizzle);
 	}
 
+	// The relative shuffles read the lane they compute through spvSubgroupShuffle.
+	if (msl_relative_shuffles_use_lane_index(get_execution_model(), msl_options) &&
+	    (spv_function_implementations.count(SPVFuncImplSubgroupShuffleXor) ||
+	     spv_function_implementations.count(SPVFuncImplSubgroupShuffleUp) ||
+	     spv_function_implementations.count(SPVFuncImplSubgroupShuffleDown)))
+	{
+		spv_function_implementations.insert(SPVFuncImplSubgroupShuffle);
+	}
+
 	for (const auto &spv_func : spv_function_implementations)
 	{
 		switch (spv_func)
@@ -9940,6 +9994,22 @@ void CompilerMSL::emit_custom_functions()
 			break;
 
 		case SPVFuncImplSubgroupShuffleXor:
+			if (msl_relative_shuffles_use_lane_index(get_execution_model(), msl_options))
+			{
+				// Metal's simd_shuffle_xor() takes one mask for the whole SIMD-group,
+				// while SPIR-V lets every invocation pass its own. Read the lane the
+				// caller's mask names through the shuffle that takes a lane index per
+				// invocation. A lane outside the group, where the result is
+				// undefined, reads the caller's own value.
+				statement("template<typename T>");
+				statement("inline T spvSubgroupShuffleXor(T value, uint mask, uint lane, uint size)");
+				begin_scope();
+				statement("uint source = lane ^ mask;");
+				statement("return spvSubgroupShuffle(value, ushort(source < size ? source : lane));");
+				end_scope();
+				statement("");
+				break;
+			}
 			statement("template<typename T>");
 			statement("inline T spvSubgroupShuffleXor(T value, ushort mask)");
 			begin_scope();
@@ -9970,6 +10040,20 @@ void CompilerMSL::emit_custom_functions()
 			break;
 
 		case SPVFuncImplSubgroupShuffleUp:
+			if (msl_relative_shuffles_use_lane_index(get_execution_model(), msl_options))
+			{
+				// As for ShuffleXor, the delta may differ between invocations. Read
+				// lane (caller - delta) through the shuffle that takes a lane index
+				// per invocation; a delta larger than the caller's lane, where the
+				// result is undefined, reads the caller's own value.
+				statement("template<typename T>");
+				statement("inline T spvSubgroupShuffleUp(T value, uint delta, uint lane)");
+				begin_scope();
+				statement("return spvSubgroupShuffle(value, ushort(delta <= lane ? lane - delta : lane));");
+				end_scope();
+				statement("");
+				break;
+			}
 			statement("template<typename T>");
 			statement("inline T spvSubgroupShuffleUp(T value, ushort delta)");
 			begin_scope();
@@ -10000,6 +10084,20 @@ void CompilerMSL::emit_custom_functions()
 			break;
 
 		case SPVFuncImplSubgroupShuffleDown:
+			if (msl_relative_shuffles_use_lane_index(get_execution_model(), msl_options))
+			{
+				// As for ShuffleXor, the delta may differ between invocations. Read
+				// lane (caller + delta) through the shuffle that takes a lane index
+				// per invocation; a lane at or past the end of the group, where the
+				// result is undefined, reads the caller's own value.
+				statement("template<typename T>");
+				statement("inline T spvSubgroupShuffleDown(T value, uint delta, uint lane, uint size)");
+				begin_scope();
+				statement("return spvSubgroupShuffle(value, ushort(delta < size - lane ? lane + delta : lane));");
+				end_scope();
+				statement("");
+				break;
+			}
 			statement("template<typename T>");
 			statement("inline T spvSubgroupShuffleDown(T value, ushort delta)");
 			begin_scope();
@@ -22786,16 +22884,31 @@ void CompilerMSL::emit_subgroup_op(const Instruction &i)
 		emit_binary_func_op(result_type, id, ops[op_idx], ops[op_idx + 1], "spvSubgroupShuffle");
 		break;
 
+	// Where the entry point has the lane index, the relative shuffles pass it
+	// (and the sub-group size) so that the helper computes the lane each
+	// invocation reads; see the helpers.
 	case OpGroupNonUniformShuffleXor:
-		emit_binary_func_op(result_type, id, ops[op_idx], ops[op_idx + 1], "spvSubgroupShuffleXor");
+		if (msl_relative_shuffles_use_lane_index(get_execution_model(), msl_options))
+			emit_quaternary_func_op(result_type, id, ops[op_idx], ops[op_idx + 1], builtin_subgroup_invocation_id_id,
+			                        builtin_subgroup_size_id, "spvSubgroupShuffleXor");
+		else
+			emit_binary_func_op(result_type, id, ops[op_idx], ops[op_idx + 1], "spvSubgroupShuffleXor");
 		break;
 
 	case OpGroupNonUniformShuffleUp:
-		emit_binary_func_op(result_type, id, ops[op_idx], ops[op_idx + 1], "spvSubgroupShuffleUp");
+		if (msl_relative_shuffles_use_lane_index(get_execution_model(), msl_options))
+			emit_trinary_func_op(result_type, id, ops[op_idx], ops[op_idx + 1], builtin_subgroup_invocation_id_id,
+			                     "spvSubgroupShuffleUp");
+		else
+			emit_binary_func_op(result_type, id, ops[op_idx], ops[op_idx + 1], "spvSubgroupShuffleUp");
 		break;
 
 	case OpGroupNonUniformShuffleDown:
-		emit_binary_func_op(result_type, id, ops[op_idx], ops[op_idx + 1], "spvSubgroupShuffleDown");
+		if (msl_relative_shuffles_use_lane_index(get_execution_model(), msl_options))
+			emit_quaternary_func_op(result_type, id, ops[op_idx], ops[op_idx + 1], builtin_subgroup_invocation_id_id,
+			                        builtin_subgroup_size_id, "spvSubgroupShuffleDown");
+		else
+			emit_binary_func_op(result_type, id, ops[op_idx], ops[op_idx + 1], "spvSubgroupShuffleDown");
 		break;
 
 	case OpGroupNonUniformRotateKHR:
@@ -24348,6 +24461,22 @@ bool CompilerMSL::OpCodePreprocessor::handle(Op opcode, const uint32_t *args, ui
 			else
 				needs_local_invocation_index = true;
 		}
+		break;
+
+	case OpGroupNonUniformShuffleXor:
+	case OpGroupNonUniformShuffleDown:
+		// The source lane is computed from the caller's lane index and checked
+		// against the sub-group size (emit_subgroup_op).
+		if (msl_relative_shuffles_use_lane_index(self.get_execution_model(), self.msl_options))
+		{
+			needs_subgroup_invocation_id = true;
+			needs_subgroup_size = true;
+		}
+		break;
+
+	case OpGroupNonUniformShuffleUp:
+		if (msl_relative_shuffles_use_lane_index(self.get_execution_model(), self.msl_options))
+			needs_subgroup_invocation_id = true;
 		break;
 
 	case OpGroupNonUniformFAdd:
