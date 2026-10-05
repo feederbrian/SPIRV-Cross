@@ -24174,6 +24174,12 @@ string CompilerMSL::image_type_glsl(const SPIRType &type, uint32_t id, bool memb
 // the answer holds whether or not the branch becomes straight-line code.
 // Nested branches narrow the set of the enclosing side.
 //
+// A reduction of a floating-point operand, and a sum or product scan of one,
+// inside such a branch is restricted to the set of its side as well, for
+// another reason: Metal's compiler can answer it with the value of an
+// identical call before the branch (see
+// emit_appgl_subgroup_branch_float_arithmetic). It asks for the lane index.
+//
 // Only the entry point is analysed, where the lane index and the group size
 // can be declared. Not narrowed: invocations that left through a return, a
 // discard or a loop exit before the operation, the cases of a switch, and
@@ -24197,15 +24203,17 @@ void CompilerMSL::analyze_subgroup_branch_masks()
 	{
 		if (!cfg.is_reachable(block_id))
 			continue;
-		bool found = false, elect = false, first_lane = false;
+		bool found = false, elect = false, first_lane = false, float_arithmetic = false;
 		for (auto &op_instr : get<SPIRBlock>(block_id).ops)
 		{
 			auto op = static_cast<Op>(op_instr.op);
-			if (!msl_subgroup_op_reads_active_set(op))
+			bool reduces_float = subgroup_float_arithmetic_on_metal_function(op_instr);
+			if (!msl_subgroup_op_reads_active_set(op) && !reduces_float)
 				continue;
 			found = true;
 			elect = elect || op == OpGroupNonUniformElect;
 			first_lane = first_lane || op == OpGroupNonUniformBroadcastFirst || op == OpSubgroupFirstInvocationKHR;
+			float_arithmetic = float_arithmetic || reduces_float;
 		}
 		if (!found)
 			continue;
@@ -24238,7 +24246,7 @@ void CompilerMSL::analyze_subgroup_branch_masks()
 			}
 			child_id = header_id;
 		}
-		needs_lane = needs_lane || (inside && elect);
+		needs_lane = needs_lane || (inside && (elect || float_arithmetic));
 		needs_size = needs_size || (inside && (elect || first_lane));
 	}
 
@@ -24618,6 +24626,14 @@ void CompilerMSL::emit_subgroup_op(const Instruction &i)
 
 	// [appgl-local] Arithmetic on emulated doubles (emit_appgl_subgroup_arithmetic_df64).
 	if (emit_appgl_subgroup_arithmetic_df64(result_type, id, op, ops, op_idx))
+	{
+		register_control_dependent_expression(id);
+		return;
+	}
+
+	// [appgl-local] Float reductions and sum and product scans inside a branch
+	// (emit_appgl_subgroup_branch_float_arithmetic).
+	if (emit_appgl_subgroup_branch_float_arithmetic(result_type, id, op, ops, op_idx))
 	{
 		register_control_dependent_expression(id);
 		return;
@@ -25103,6 +25119,114 @@ bool CompilerMSL::emit_appgl_subgroup_arithmetic_df64(uint32_t result_type, uint
 
 	add_spv_func_and_recompile(SPVFuncImplSubgroupArithmeticDf64);
 	emit_unary_func_op(result_type, result_id, ops[op_idx + 1], join("spvSubgroupDf64", kind, name).c_str());
+	return true;
+}
+
+// [appgl-local] Whether emit_subgroup_op lowers this instruction to one of
+// Metal's SIMD-group reductions or prefix scans on a floating-point operand:
+// the reduction of a float add, mul, min or max, and the inclusive and
+// exclusive scans of a float add or mul. The scans of the minimum and the
+// maximum and every operation on emulated doubles use the walking helpers.
+bool CompilerMSL::subgroup_float_arithmetic_on_metal_function(const Instruction &i)
+{
+	auto op = static_cast<Op>(i.op);
+	if (op != OpGroupNonUniformFAdd && op != OpGroupNonUniformFMul && op != OpGroupNonUniformFMin &&
+	    op != OpGroupNonUniformFMax)
+		return false;
+	if (i.length < 5)
+		return false;
+	const uint32_t *ops = stream(i);
+	auto operation = static_cast<GroupOperation>(ops[3]);
+	bool sum_or_product = op == OpGroupNonUniformFAdd || op == OpGroupNonUniformFMul;
+	if (operation != GroupOperationReduce &&
+	    !(sum_or_product && (operation == GroupOperationInclusiveScan || operation == GroupOperationExclusiveScan)))
+		return false;
+	auto &type = get<SPIRType>(ops[0]);
+	return (type.basetype == SPIRType::Float || type.basetype == SPIRType::Half) && type.columns == 1;
+}
+
+// [appgl-local] Inside a branch analyze_subgroup_branch_masks() chose, a
+// reduction of a floating-point operand, and a sum or product scan of one,
+// combine the operand of the invocations in the side's set and the
+// operation's identity for the other lanes. Metal's compiler can answer a
+// float SIMD-group reduction inside a branch with the value of an identical
+// call that dominates the branch, computed for every thread of the group (a
+// float sum inside the branch came back equal to the sum before it; integer
+// reductions are evaluated again). An operand that depends on the side's
+// set, a ballot taken before the branch, matches no call outside it, and the
+// lanes outside the set add only the identity: a reduction gives the result
+// over the side's invocations, and a scan gives each of them the prefix over
+// the side's invocations, whether or not the branch becomes straight-line
+// code. The identities are 0 for the sum, 1 for the product, the largest
+// finite value for the minimum and the lowest finite value for the maximum:
+// finite, because fast math, the default, lets the compiler assume that no
+// operand is infinite and drop an infinite one. Returns false, having
+// emitted nothing, outside such a branch and for every other operation.
+bool CompilerMSL::emit_appgl_subgroup_branch_float_arithmetic(uint32_t result_type, uint32_t result_id, Op op,
+                                                             const uint32_t *ops, uint32_t op_idx)
+{
+	if (subgroup_branch_masks.empty() || !builtin_subgroup_invocation_id_id)
+		return false;
+
+	auto operation = static_cast<GroupOperation>(ops[op_idx]);
+	const char *func = nullptr;
+	switch (op)
+	{
+	case OpGroupNonUniformFAdd:
+		if (operation == GroupOperationReduce)
+			func = "simd_sum";
+		else if (operation == GroupOperationInclusiveScan)
+			func = "simd_prefix_inclusive_sum";
+		else if (operation == GroupOperationExclusiveScan)
+			func = "simd_prefix_exclusive_sum";
+		break;
+	case OpGroupNonUniformFMul:
+		if (operation == GroupOperationReduce)
+			func = "simd_product";
+		else if (operation == GroupOperationInclusiveScan)
+			func = "simd_prefix_inclusive_product";
+		else if (operation == GroupOperationExclusiveScan)
+			func = "simd_prefix_exclusive_product";
+		break;
+	case OpGroupNonUniformFMin:
+		if (operation == GroupOperationReduce)
+			func = "simd_min";
+		break;
+	case OpGroupNonUniformFMax:
+		if (operation == GroupOperationReduce)
+			func = "simd_max";
+		break;
+	default:
+		break;
+	}
+	if (!func)
+		return false;
+	auto &type = get<SPIRType>(result_type);
+	if ((type.basetype != SPIRType::Float && type.basetype != SPIRType::Half) || type.columns != 1)
+		return false;
+
+	string identity;
+	if (op == OpGroupNonUniformFAdd)
+		identity = "0";
+	else if (op == OpGroupNonUniformFMul)
+		identity = "1";
+	else
+	{
+		SPIRType scalar_type = type;
+		scalar_type.vecsize = 1;
+		identity = join("numeric_limits<", type_to_glsl(scalar_type),
+		                op == OpGroupNonUniformFMin ? ">::max()" : ">::lowest()");
+	}
+
+	add_spv_func_and_recompile(SPVFuncImplSubgroupBallotBitExtract);
+	uint32_t value = ops[op_idx + 1];
+	bool forward = should_forward(value);
+	emit_op(result_type, result_id,
+	        join(func, "(spvSubgroupBallotBitExtract(", subgroup_branch_masks.back(), ", ",
+	             to_expression(builtin_subgroup_invocation_id_id), ") ? ", to_enclosed_unpacked_expression(value),
+	             " : ", type_to_glsl(type), "(", identity, "))"),
+	        forward);
+	inherit_expression_dependencies(result_id, value);
 	return true;
 }
 

@@ -1336,6 +1336,9 @@ protected:
 	                              uint32_t op_idx, SPIRType::BaseType int_type, SPIRType::BaseType uint_type);
 	bool emit_appgl_subgroup_arithmetic_df64(uint32_t result_type, uint32_t result_id, Op op, const uint32_t *ops,
 	                                         uint32_t op_idx);
+	bool subgroup_float_arithmetic_on_metal_function(const Instruction &i);
+	bool emit_appgl_subgroup_branch_float_arithmetic(uint32_t result_type, uint32_t result_id, Op op,
+	                                                 const uint32_t *ops, uint32_t op_idx);
 	std::string to_texture_op(const Instruction &i, bool sparse, bool *forward,
 	                          SmallVector<uint32_t> &inherited_expressions) override;
 	void emit_fixup() override;
