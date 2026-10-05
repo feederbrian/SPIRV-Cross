@@ -9470,6 +9470,156 @@ static const char *const appgl_subgroup_scan_logical[] = {
 	"",
 };
 
+// [appgl-local] The arithmetic group operations on the emulated double
+// (appgl_df64, appgl_df64x2..4). Metal's SIMD-group functions take no
+// struct, so the reduction and both scans of the sum, product, min and max
+// combine the values of the active invocations in invocation order, from
+// the operation's identity (0, 1, +infinity, -infinity), with the
+// emulation's own add, mul, min and max. The helper counts the active
+// invocations (simd_sum) and its rank among them (simd_prefix_exclusive_sum),
+// then walks the lanes of the vote mask in order, reading the two words of
+// a component in one shuffle at a lane index per invocation: a reduction
+// takes every active invocation, an inclusive scan those up to the
+// caller's rank, an exclusive scan those below it. An inactive lane is never
+// read, and the walk stops once every active invocation was seen.
+static const char *const appgl_subgroup_arithmetic_df64[] = {
+	"struct spvSubgroupDf64SumOp",
+	"{",
+	"    static appgl_df64 identity() { return appgl_df64(0.0f); }",
+	"    static appgl_df64 combine(appgl_df64 a, appgl_df64 b) { return appgl_df64_add(a, b); }",
+	"};",
+	"",
+	"struct spvSubgroupDf64ProductOp",
+	"{",
+	"    static appgl_df64 identity() { return appgl_df64(1.0f); }",
+	"    static appgl_df64 combine(appgl_df64 a, appgl_df64 b) { return appgl_df64_mul(a, b); }",
+	"};",
+	"",
+	"struct spvSubgroupDf64MinOp",
+	"{",
+	"    static appgl_df64 identity() { return appgl_df64(uint2(0x7f800000u, 0u)); }",
+	"    static appgl_df64 combine(appgl_df64 a, appgl_df64 b) { return appgl_df64_min(a, b); }",
+	"};",
+	"",
+	"struct spvSubgroupDf64MaxOp",
+	"{",
+	"    static appgl_df64 identity() { return appgl_df64(uint2(0xff800000u, 0u)); }",
+	"    static appgl_df64 combine(appgl_df64 a, appgl_df64 b) { return appgl_df64_max(a, b); }",
+	"};",
+	"",
+	"template<typename Op>",
+	"inline appgl_df64 spvSubgroupDf64Scan(appgl_df64 value, uint mode)",
+	"{",
+	"    uint2 active = as_type<uint2>((simd_vote::vote_t)simd_active_threads_mask());",
+	"    uint count = simd_sum(1u);",
+	"    uint rank = simd_prefix_exclusive_sum(1u);",
+	"    uint limit = mode == 0u ? count : (mode == 1u ? rank + 1u : rank);",
+	"    ushort first = ushort(active.x != 0u ? ctz(active.x) : 32u + ctz(active.y));",
+	"    appgl_df64 result = Op::identity();",
+	"    uint seen = 0u;",
+	"    for (uint lane = 0u; lane < 64u && seen < count; lane++)",
+	"    {",
+	"        bool on = extract_bits(lane < 32u ? active.x : active.y, lane % 32u, 1u) != 0u;",
+	"        appgl_df64 other = appgl_df64(simd_shuffle(value.words, on ? ushort(lane) : first));",
+	"        if (on && seen < limit)",
+	"            result = Op::combine(result, other);",
+	"        seen += on ? 1u : 0u;",
+	"    }",
+	"    return result;",
+	"}",
+	"",
+	"template<typename Op>",
+	"inline appgl_df64x2 spvSubgroupDf64Scan(appgl_df64x2 value, uint mode)",
+	"{",
+	"    return appgl_df64x2(spvSubgroupDf64Scan<Op>(value.x, mode), spvSubgroupDf64Scan<Op>(value.y, mode));",
+	"}",
+	"",
+	"template<typename Op>",
+	"inline appgl_df64x3 spvSubgroupDf64Scan(appgl_df64x3 value, uint mode)",
+	"{",
+	"    return appgl_df64x3(spvSubgroupDf64Scan<Op>(value.x, mode), spvSubgroupDf64Scan<Op>(value.y, mode), spvSubgroupDf64Scan<Op>(value.z, mode));",
+	"}",
+	"",
+	"template<typename Op>",
+	"inline appgl_df64x4 spvSubgroupDf64Scan(appgl_df64x4 value, uint mode)",
+	"{",
+	"    return appgl_df64x4(spvSubgroupDf64Scan<Op>(value.x, mode), spvSubgroupDf64Scan<Op>(value.y, mode), spvSubgroupDf64Scan<Op>(value.z, mode), spvSubgroupDf64Scan<Op>(value.w, mode));",
+	"}",
+	"",
+	"template<typename V>",
+	"inline V spvSubgroupDf64ReduceSum(V value)",
+	"{",
+	"    return spvSubgroupDf64Scan<spvSubgroupDf64SumOp>(value, 0u);",
+	"}",
+	"",
+	"template<typename V>",
+	"inline V spvSubgroupDf64InclusiveSum(V value)",
+	"{",
+	"    return spvSubgroupDf64Scan<spvSubgroupDf64SumOp>(value, 1u);",
+	"}",
+	"",
+	"template<typename V>",
+	"inline V spvSubgroupDf64ExclusiveSum(V value)",
+	"{",
+	"    return spvSubgroupDf64Scan<spvSubgroupDf64SumOp>(value, 2u);",
+	"}",
+	"",
+	"template<typename V>",
+	"inline V spvSubgroupDf64ReduceProduct(V value)",
+	"{",
+	"    return spvSubgroupDf64Scan<spvSubgroupDf64ProductOp>(value, 0u);",
+	"}",
+	"",
+	"template<typename V>",
+	"inline V spvSubgroupDf64InclusiveProduct(V value)",
+	"{",
+	"    return spvSubgroupDf64Scan<spvSubgroupDf64ProductOp>(value, 1u);",
+	"}",
+	"",
+	"template<typename V>",
+	"inline V spvSubgroupDf64ExclusiveProduct(V value)",
+	"{",
+	"    return spvSubgroupDf64Scan<spvSubgroupDf64ProductOp>(value, 2u);",
+	"}",
+	"",
+	"template<typename V>",
+	"inline V spvSubgroupDf64ReduceMin(V value)",
+	"{",
+	"    return spvSubgroupDf64Scan<spvSubgroupDf64MinOp>(value, 0u);",
+	"}",
+	"",
+	"template<typename V>",
+	"inline V spvSubgroupDf64InclusiveMin(V value)",
+	"{",
+	"    return spvSubgroupDf64Scan<spvSubgroupDf64MinOp>(value, 1u);",
+	"}",
+	"",
+	"template<typename V>",
+	"inline V spvSubgroupDf64ExclusiveMin(V value)",
+	"{",
+	"    return spvSubgroupDf64Scan<spvSubgroupDf64MinOp>(value, 2u);",
+	"}",
+	"",
+	"template<typename V>",
+	"inline V spvSubgroupDf64ReduceMax(V value)",
+	"{",
+	"    return spvSubgroupDf64Scan<spvSubgroupDf64MaxOp>(value, 0u);",
+	"}",
+	"",
+	"template<typename V>",
+	"inline V spvSubgroupDf64InclusiveMax(V value)",
+	"{",
+	"    return spvSubgroupDf64Scan<spvSubgroupDf64MaxOp>(value, 1u);",
+	"}",
+	"",
+	"template<typename V>",
+	"inline V spvSubgroupDf64ExclusiveMax(V value)",
+	"{",
+	"    return spvSubgroupDf64Scan<spvSubgroupDf64MaxOp>(value, 2u);",
+	"}",
+	"",
+};
+
 // Emits any needed custom function bodies.
 // Metal helper functions must be static force-inline, i.e. static inline __attribute__((always_inline))
 // otherwise they will cause problems when linked together in a single Metallib.
@@ -10997,6 +11147,12 @@ void CompilerMSL::emit_custom_functions()
 
 		case SPVFuncImplSubgroupScanLogical:
 			for (auto *line : appgl_subgroup_scan_logical)
+				statement(line);
+			break;
+
+		// [appgl-local] See appgl_subgroup_arithmetic_df64.
+		case SPVFuncImplSubgroupArithmeticDf64:
+			for (auto *line : appgl_subgroup_arithmetic_df64)
 				statement(line);
 			break;
 
@@ -23701,6 +23857,13 @@ void CompilerMSL::emit_subgroup_op(const Instruction &i)
 		return;
 	}
 
+	// [appgl-local] Arithmetic on emulated doubles (emit_appgl_subgroup_arithmetic_df64).
+	if (emit_appgl_subgroup_arithmetic_df64(result_type, id, op, ops, op_idx))
+	{
+		register_control_dependent_expression(id);
+		return;
+	}
+
 	switch (op)
 	{
 	// Inside a branch analyze_subgroup_branch_masks() chose, an elect, a broadcast
@@ -24134,6 +24297,53 @@ bool CompilerMSL::emit_appgl_subgroup_scan(uint32_t result_type, uint32_t result
 		emit_unary_func_op_cast(result_type, result_id, ops[op_idx + 1], helper.c_str(), cast_type, cast_type);
 	else
 		emit_unary_func_op(result_type, result_id, ops[op_idx + 1], helper.c_str());
+	return true;
+}
+
+// [appgl-local] The reduction and the scans of the sum, product, min and max
+// on an emulated double become calls of the helpers of
+// appgl_subgroup_arithmetic_df64. Returns false, having emitted nothing, for
+// every other group operation, which keeps its lowering in emit_subgroup_op.
+bool CompilerMSL::emit_appgl_subgroup_arithmetic_df64(uint32_t result_type, uint32_t result_id, Op op,
+                                                      const uint32_t *ops, uint32_t op_idx)
+{
+	if (!msl_options.is_macos() || msl_options.use_quadgroup_operation())
+		return false;
+
+	const char *name = nullptr;
+	switch (op)
+	{
+	case OpGroupNonUniformFAdd:
+		name = "Sum";
+		break;
+	case OpGroupNonUniformFMul:
+		name = "Product";
+		break;
+	case OpGroupNonUniformFMin:
+		name = "Min";
+		break;
+	case OpGroupNonUniformFMax:
+		name = "Max";
+		break;
+	default:
+		return false;
+	}
+	if (!appgl_fp64_emulation_enabled_for_type(get<SPIRType>(result_type)))
+		return false;
+
+	auto operation = static_cast<GroupOperation>(ops[op_idx]);
+	const char *kind = nullptr;
+	if (operation == GroupOperationReduce)
+		kind = "Reduce";
+	else if (operation == GroupOperationInclusiveScan)
+		kind = "Inclusive";
+	else if (operation == GroupOperationExclusiveScan)
+		kind = "Exclusive";
+	else
+		return false;
+
+	add_spv_func_and_recompile(SPVFuncImplSubgroupArithmeticDf64);
+	emit_unary_func_op(result_type, result_id, ops[op_idx + 1], join("spvSubgroupDf64", kind, name).c_str());
 	return true;
 }
 

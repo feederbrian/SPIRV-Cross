@@ -1271,6 +1271,8 @@ protected:
 		// [appgl-local] Sub-group scans Metal has no function for.
 		SPVFuncImplSubgroupScanLanes,
 		SPVFuncImplSubgroupScanLogical,
+		// [appgl-local] The arithmetic group operations on emulated doubles.
+		SPVFuncImplSubgroupArithmeticDf64,
 	};
 
 	// If the underlying resource has been used for comparison then duplicate loads of that resource must be too
@@ -1300,6 +1302,8 @@ protected:
 	                                   SPIRType::BaseType expected_result_type);
 	bool emit_appgl_subgroup_scan(uint32_t result_type, uint32_t result_id, Op op, const uint32_t *ops,
 	                              uint32_t op_idx, SPIRType::BaseType int_type, SPIRType::BaseType uint_type);
+	bool emit_appgl_subgroup_arithmetic_df64(uint32_t result_type, uint32_t result_id, Op op, const uint32_t *ops,
+	                                         uint32_t op_idx);
 	std::string to_texture_op(const Instruction &i, bool sparse, bool *forward,
 	                          SmallVector<uint32_t> &inherited_expressions) override;
 	void emit_fixup() override;
