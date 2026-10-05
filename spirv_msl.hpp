@@ -1505,10 +1505,16 @@ protected:
 		std::unordered_map<uint32_t, LocationMeta> location_meta;
 		bool strip_array = false;
 		bool allow_local_declaration = false;
+		// [appgl-local] The per-vertex or per-primitive block of a mesh function,
+		// whose members emit_mesh_outputs() copies from the output variables.
+		bool mesh_copy_out = false;
 	};
 
 	std::string to_tesc_invocation_id();
 	void emit_local_masked_variable(const SPIRVariable &masked_var, bool strip_array);
+	// [appgl-local] The copy-out access chain of a flattened mesh output member.
+	void record_mesh_output_member_access(const SPIRType &ib_type, uint32_t ib_mbr_idx,
+	                                      const std::string &var_name, const std::string &chain);
 	void add_variable_to_interface_block(StorageClass storage, const std::string &ib_var_ref, SPIRType &ib_type,
 	                                     SPIRVariable &var, InterfaceBlockMeta &meta);
 	void add_composite_variable_to_interface_block(StorageClass storage, const std::string &ib_var_ref,
@@ -1691,6 +1697,9 @@ protected:
 	uint32_t builtin_mesh_primitive_indices_id = 0;
 	uint32_t builtin_mesh_sizes_id = 0;
 	uint32_t builtin_task_grid_id = 0;
+	// [appgl-local] (block type id << 32 | member index) -> the access after the
+	// variable name, for the mesh copy-out (record_mesh_output_member_access).
+	std::unordered_map<uint64_t, std::string> mesh_output_member_access;
 	uint32_t builtin_frag_depth_id = 0;
 	uint32_t swizzle_buffer_id = 0;
 	uint32_t buffer_size_buffer_id = 0;

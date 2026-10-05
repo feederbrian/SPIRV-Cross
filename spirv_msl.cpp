@@ -3833,6 +3833,9 @@ void CompilerMSL::add_composite_variable_to_interface_block(StorageClass storage
 		set_extended_member_decoration(ib_type.self, ib_mbr_idx, SPIRVCrossDecorationInterfaceOrigID, var.self);
 		if (int64_transport)
 			int64_transport_member(ib_type, ib_mbr_idx, int64_src_vec, is_flat);
+		if (meta.mesh_copy_out && !is_builtin && !words)
+			record_mesh_output_member_access(ib_type, ib_mbr_idx, to_name(var.self),
+			                                 join(to_name(var.self), flat_index_expr(i)));
 
 		// Only flatten/unflatten IO composites for non-tessellation cases where arrays are not stripped.
 		if (!meta.strip_array)
@@ -4150,6 +4153,11 @@ void CompilerMSL::add_composite_member_variable_to_interface_block(StorageClass 
 		set_extended_member_decoration(ib_type.self, ib_mbr_idx, SPIRVCrossDecorationInterfaceMemberIndex, var_mbr_idx);
 		if (int64_transport)
 			int64_transport_member(ib_type, ib_mbr_idx, int64_src_vec, is_flat);
+		if (meta.mesh_copy_out && !is_builtin &&
+		    (mbr_is_indexable || var_chain_qual != to_name(var.self) || var_mbr_idx != mbr_idx))
+			record_mesh_output_member_access(ib_type, ib_mbr_idx, to_name(var.self),
+			                                 join(var_chain_qual, ".", to_member_name(var_type, mbr_idx),
+			                                      member_flat_index_expr(i)));
 
 		// Unflatten or flatten from [[stage_in]] or [[stage_out]] as appropriate.
 		if (!meta.strip_array && meta.allow_local_declaration)
@@ -4409,6 +4417,8 @@ void CompilerMSL::add_plain_member_variable_to_interface_block(StorageClass stor
 
 	set_extended_member_decoration(ib_type.self, ib_mbr_idx, SPIRVCrossDecorationInterfaceOrigID, var.self);
 	set_extended_member_decoration(ib_type.self, ib_mbr_idx, SPIRVCrossDecorationInterfaceMemberIndex, var_mbr_idx);
+	if (meta.mesh_copy_out && !is_builtin && (var_chain_qual != to_name(var.self) || var_mbr_idx != mbr_idx))
+		record_mesh_output_member_access(ib_type, ib_mbr_idx, to_name(var.self), var_chain);
 }
 
 // In Metal, the tessellation levels are stored as tightly packed half-precision floating point values.
@@ -5061,6 +5071,14 @@ uint32_t CompilerMSL::add_interface_block(StorageClass storage, bool patch)
 
 	ir.for_each_typed_id<SPIRVariable>([&](uint32_t var_id, SPIRVariable &var) {
 		if (var.storage != storage)
+			return;
+
+		// [appgl-local] The mesh grid properties of an object function are an entry
+		// argument the translator adds, never a stage output. Below SPIR-V 1.4 every
+		// output of a single entry point counts as part of its interface, which made
+		// an empty output structure the return type, and Metal refuses an object
+		// function that returns one.
+		if (builtin_task_grid_id != 0 && var_id == builtin_task_grid_id)
 			return;
 
 		auto &type = this->get<SPIRType>(var.basetype);
@@ -5798,6 +5816,7 @@ uint32_t CompilerMSL::add_meshlet_block(bool per_primitive)
 	{
 		meta.strip_array = true;
 		meta.allow_local_declaration = false;
+		meta.mesh_copy_out = get_execution_model() == ExecutionModelMeshEXT;
 		add_variable_to_interface_block(StorageClassOutput, "", type, *p_var, meta);
 	}
 
@@ -28233,6 +28252,22 @@ void CompilerMSL::emit_mesh_entry_point()
 	ir.default_entry_point = func_id;
 }
 
+// [appgl-local] emit_mesh_outputs() copies each member of the per-vertex and
+// per-primitive blocks from its output variable, by the member index the
+// interface records: an index into the variable's own structure. A member
+// flattened from an array element or a matrix column, one inside a nested
+// structure, and one after a nested structure (the index counts the nested
+// members) need the whole access chain, recorded here as the text after the
+// variable name, such as "[1]", ".inner.x" or ".elements[3]". Members the
+// index names right are not recorded and keep their text.
+void CompilerMSL::record_mesh_output_member_access(const SPIRType &ib_type, uint32_t ib_mbr_idx,
+                                                   const std::string &var_name, const std::string &chain)
+{
+	if (chain.size() <= var_name.size() || chain.compare(0, var_name.size(), var_name) != 0)
+		return;
+	mesh_output_member_access[(uint64_t(ib_type.self) << 32) | ib_mbr_idx] = chain.substr(var_name.size());
+}
+
 void CompilerMSL::emit_mesh_outputs()
 {
 	auto &mode = get_entry_point();
@@ -28276,6 +28311,15 @@ void CompilerMSL::emit_mesh_outputs()
 			// Clip/cull distances are special-case
 			if (orig_var == 0 && orig_id == (~0u))
 				continue;
+
+			// [appgl-local] See record_mesh_output_member_access().
+			auto mesh_access = mesh_output_member_access.find((uint64_t(type_vert.self) << 32) | index);
+			if (mesh_access != mesh_output_member_access.end())
+			{
+				statement("spvV.", to_member_name(type_vert, index), " = ", to_name(orig_var), "[spvVI]",
+				          mesh_access->second, ";");
+				continue;
+			}
 
 			auto &orig = get<SPIRVariable>(orig_var);
 			auto &orig_type = get<SPIRType>(orig.basetype);
@@ -28386,6 +28430,14 @@ void CompilerMSL::emit_mesh_outputs()
 						get_extended_member_decoration(type_prim.self, index, SPIRVCrossDecorationInterfaceOrigID);
 				uint32_t orig_id =
 						get_extended_member_decoration(type_prim.self, index, SPIRVCrossDecorationInterfaceMemberIndex);
+				// [appgl-local] See record_mesh_output_member_access().
+				auto mesh_access = mesh_output_member_access.find((uint64_t(type_prim.self) << 32) | index);
+				if (mesh_access != mesh_output_member_access.end())
+				{
+					statement("spvP.", to_member_name(type_prim, index), " = ", to_name(orig_var), "[spvPI]",
+					          mesh_access->second, ";");
+					continue;
+				}
 				auto &orig = get<SPIRVariable>(orig_var);
 				auto &orig_type = get<SPIRType>(orig.basetype);
 
