@@ -1288,6 +1288,9 @@ protected:
 		SPVFuncImplMulExtended,
 		SPVFuncImplSetMeshOutputsEXT,
 		SPVFuncImplAssume,
+		// [appgl-local] Sub-group scans Metal has no function for.
+		SPVFuncImplSubgroupScanLanes,
+		SPVFuncImplSubgroupScanLogical,
 	};
 
 	// If the underlying resource has been used for comparison then duplicate loads of that resource must be too
@@ -1315,6 +1318,8 @@ protected:
 	void emit_subgroup_cluster_op_cast(uint32_t result_type, uint32_t result_id, uint32_t cluster_size, uint32_t op0,
 	                                   const char *op, SPIRType::BaseType input_type,
 	                                   SPIRType::BaseType expected_result_type);
+	bool emit_appgl_subgroup_scan(uint32_t result_type, uint32_t result_id, Op op, const uint32_t *ops,
+	                              uint32_t op_idx, SPIRType::BaseType int_type, SPIRType::BaseType uint_type);
 	std::string to_texture_op(const Instruction &i, bool sparse, bool *forward,
 	                          SmallVector<uint32_t> &inherited_expressions) override;
 	void emit_fixup() override;
