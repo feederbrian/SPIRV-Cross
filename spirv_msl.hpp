@@ -491,6 +491,18 @@ public:
 		// hooks, and a wide 64-bit integer vector spans two locations.
 		bool appgl_int64_stage_transport = false;
 
+		// AppGL fork: each sub-group has one active invocation, invocation 0 of a
+		// sub-group of fixed_subgroup_size invocations (32 when that is zero). The
+		// sub-group built-ins become constants, and every sub-group operation an
+		// expression of the invocation's own values: a reduction, an inclusive scan
+		// or a clustered reduction is the operand, an exclusive scan the identity
+		// of the operation, a broadcast, shuffle, rotate or quad operation the
+		// invocation's own value (any other invocation is inactive, and reading it
+		// is undefined), a vote or a ballot this invocation alone. No SIMD-group
+		// function or attribute is emitted, so a vertex function, which has none,
+		// can use sub-group operations.
+		bool appgl_single_invocation_subgroups = false;
+
 		// AppGL fork addition (phase-3B-metal-tess-TF): when set, a
 		// tessellation evaluation shader is translated as a compute
 		// kernel rather than a `[[patch(...)]] vertex` function.
