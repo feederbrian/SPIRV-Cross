@@ -4847,7 +4847,12 @@ void CompilerMSL::add_variable_to_interface_block(StorageClass storage, const st
 						const string var_name = to_name(var.self);
 						string mbr_name_qual = var_name;
 						string var_chain_qual = var_name;
-						if (elem_cnt > 1)
+						// AppGL: an array of one structure is an array too. Its flattened
+						// members take the element suffix and the fixups' access chain the
+						// element subscript, as for any other size: the local the fixups
+						// address is declared with the array type. An interface whose outer
+						// dimension is stripped keeps its member names.
+						if (elem_cnt > 1 || (!var_array_dims.empty() && !meta.strip_array))
 						{
 							mbr_name_qual += join("_", elem_idx);
 							if (var_array_dims.size() > 1)
