@@ -18611,6 +18611,11 @@ void CompilerGLSL::branch(BlockID from, uint32_t cond, BlockID true_block, Block
 	if (!true_block_needs_code && !false_block_needs_code)
 		return;
 
+	// The invocations that take each side, when the backend restricts the
+	// sub-group operations of the branch to them: declared before the branch.
+	string true_mask, false_mask;
+	bool masked = begin_subgroup_branch_masks(from, cond, true_mask, false_mask);
+
 	// We might have a loop merge here. Only consider selection flattening constructs.
 	// Loop hints are handled explicitly elsewhere.
 	if (from_block.hint == SPIRBlock::HintFlatten || from_block.hint == SPIRBlock::HintDontFlatten)
@@ -18620,14 +18625,22 @@ void CompilerGLSL::branch(BlockID from, uint32_t cond, BlockID true_block, Block
 	{
 		statement("if (", to_expression(cond), ")");
 		begin_scope();
+		if (masked)
+			subgroup_branch_masks.push_back(true_mask);
 		branch(from, true_block);
+		if (masked)
+			subgroup_branch_masks.pop_back();
 		end_scope();
 
 		if (false_block_needs_code)
 		{
 			statement("else");
 			begin_scope();
+			if (masked)
+				subgroup_branch_masks.push_back(false_mask);
 			branch(from, false_block);
+			if (masked)
+				subgroup_branch_masks.pop_back();
 			end_scope();
 		}
 	}
@@ -18636,7 +18649,11 @@ void CompilerGLSL::branch(BlockID from, uint32_t cond, BlockID true_block, Block
 		// Only need false path, use negative conditional.
 		statement("if (!", to_enclosed_expression(cond), ")");
 		begin_scope();
+		if (masked)
+			subgroup_branch_masks.push_back(false_mask);
 		branch(from, false_block);
+		if (masked)
+			subgroup_branch_masks.pop_back();
 		end_scope();
 	}
 }
