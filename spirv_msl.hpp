@@ -1196,6 +1196,7 @@ protected:
 		SPVFuncImplSubgroupBroadcast,
 		SPVFuncImplSubgroupBroadcastFirst,
 		SPVFuncImplSubgroupBallot,
+		SPVFuncImplSubgroupFirstActive,
 		SPVFuncImplSubgroupBallotBitExtract,
 		SPVFuncImplSubgroupBallotFindLSB,
 		SPVFuncImplSubgroupBallotFindMSB,
@@ -1285,6 +1286,10 @@ protected:
 	void emit_function_prototype(SPIRFunction &func, const Bitset &return_flags) override;
 	void emit_sampled_image_op(uint32_t result_type, uint32_t result_id, uint32_t image_id, uint32_t samp_id) override;
 	void emit_subgroup_op(const Instruction &i) override;
+	bool begin_subgroup_branch_masks(BlockID from, uint32_t cond, std::string &true_mask,
+	                                 std::string &false_mask) override;
+	void analyze_subgroup_branch_masks();
+	std::string subgroup_branch_first_lane();
 	void emit_subgroup_cluster_op(uint32_t result_type, uint32_t result_id, uint32_t cluster_size, uint32_t op0,
 	                              const char *op);
 	void emit_subgroup_cluster_op_cast(uint32_t result_type, uint32_t result_id, uint32_t cluster_size, uint32_t op0,
@@ -1762,6 +1767,9 @@ protected:
 	bool needs_local_invocation_index = false;
 	bool needs_subgroup_invocation_id = false;
 	bool needs_subgroup_size = false;
+	// Two-way branches of the entry point whose sides hold a sub-group
+	// operation that depends on the active invocations.
+	std::unordered_set<uint32_t> subgroup_mask_branches;
 	bool needs_sample_id = false;
 	bool needs_helper_invocation = false;
 	bool needs_workgroup_zero_init = false;

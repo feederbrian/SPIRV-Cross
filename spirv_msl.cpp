@@ -68,6 +68,23 @@ static bool msl_relative_shuffles_use_lane_index(ExecutionModel model, const Com
 	}
 }
 
+// Sub-group operations whose result depends on which invocations of the group
+// execute them and that a branch restricts (see analyze_subgroup_branch_masks).
+static bool msl_subgroup_op_reads_active_set(Op op)
+{
+	switch (op)
+	{
+	case OpGroupNonUniformElect:
+	case OpGroupNonUniformBroadcastFirst:
+	case OpSubgroupFirstInvocationKHR:
+	case OpGroupNonUniformBallot:
+	case OpSubgroupBallotKHR:
+		return true;
+	default:
+		return false;
+	}
+}
+
 CompilerMSL::CompilerMSL(std::vector<uint32_t> spirv_)
     : CompilerGLSL(std::move(spirv_))
 {
@@ -2286,6 +2303,9 @@ void CompilerMSL::preprocess_op_codes()
 		needs_subgroup_invocation_id = true;
 	if (preproc.needs_subgroup_size)
 		needs_subgroup_size = true;
+	// The branches whose sub-group operations are restricted to the invocations
+	// of their side; this can ask for the lane index and the group size.
+	analyze_subgroup_branch_masks();
 	// build_implicit_builtins() hasn't run yet, and in fact, this needs to execute
 	// before then so that gl_SampleID will get added; so we also need to check if
 	// that function would add gl_FragCoord.
@@ -10302,6 +10322,19 @@ void CompilerMSL::emit_custom_functions()
 				statement("// 128 lanes in an SIMD-group.");
 				statement("return uint4(as_type<uint2>((simd_vote::vote_t)vote), 0, 0);");
 			}
+			end_scope();
+			statement("");
+			break;
+
+		case SPVFuncImplSubgroupFirstActive:
+			// The lowest lane of a set of invocations, lane 0 for an empty set (no
+			// invocation uses the result then). A ballot leaves the bits at or above
+			// the group size undefined, so they are cleared first.
+			statement("inline uint spvSubgroupFirstActive(uint4 active, uint gl_SubgroupSize)");
+			begin_scope();
+			statement("uint lo = active.x & extract_bits(0xFFFFFFFFu, 0, min(gl_SubgroupSize, 32u));");
+			statement("uint hi = active.y & extract_bits(0xFFFFFFFFu, 0, (uint)max((int)gl_SubgroupSize - 32, 0));");
+			statement("return lo != 0u ? ctz(lo) : (hi != 0u ? 32u + ctz(hi) : 0u);");
 			end_scope();
 			statement("");
 			break;
@@ -23235,6 +23268,132 @@ string CompilerMSL::image_type_glsl(const SPIRType &type, uint32_t id, bool memb
 	return img_type_name;
 }
 
+// A SIMD-group function answers for the threads that execute it (MSL 6.10.2:
+// "An active thread is a thread that is executing"; a ballot sets the bits of
+// inactive threads to 0, simd_is_first and simd_broadcast_first name the first
+// active thread). Metal's compiler can turn a short branch into straight-line
+// code that every thread of the enclosing code executes, and then a ballot, an
+// elect or a broadcast of the first invocation written inside the branch
+// answers for invocations that did not take it. A copy of the condition passed
+// as the operand does not help: inside the branch the compiler knows it is true.
+//
+// So a two-way branch whose sides hold such an operation records, before the
+// code splits, the invocations that take its true side, as a ballot of the
+// condition (the false side takes the others of the enclosing set), and each
+// operation inside is restricted to the set of its side: a ballot is masked
+// with it, an elect and a broadcast of the first invocation use the lowest lane
+// of the set among the executing invocations. The set is the result of a
+// SIMD-group function, which the compiler cannot derive from the condition, so
+// the answer holds whether or not the branch becomes straight-line code.
+// Nested branches narrow the set of the enclosing side.
+//
+// Only the entry point is analysed, where the lane index and the group size
+// can be declared. Not narrowed: invocations that left through a return, a
+// discard or a loop exit before the operation, the cases of a switch, and
+// operations in other functions.
+void CompilerMSL::analyze_subgroup_branch_masks()
+{
+	subgroup_mask_branches.clear();
+	if (!msl_options.is_macos() || !msl_options.supports_msl_version(2, 1) ||
+	    !msl_relative_shuffles_use_lane_index(get_execution_model(), msl_options))
+		return;
+
+	auto cfg_itr = function_cfgs.find(ir.default_entry_point);
+	if (cfg_itr == end(function_cfgs) || !cfg_itr->second)
+		return;
+	auto &cfg = *cfg_itr->second;
+	auto &func = get<SPIRFunction>(ir.default_entry_point);
+
+	bool needs_lane = false;
+	bool needs_size = false;
+	for (auto block_id : func.blocks)
+	{
+		if (!cfg.is_reachable(block_id))
+			continue;
+		bool found = false, elect = false, first_lane = false;
+		for (auto &op_instr : get<SPIRBlock>(block_id).ops)
+		{
+			auto op = static_cast<Op>(op_instr.op);
+			if (!msl_subgroup_op_reads_active_set(op))
+				continue;
+			found = true;
+			elect = elect || op == OpGroupNonUniformElect;
+			first_lane = first_lane || op == OpGroupNonUniformBroadcastFirst || op == OpSubgroupFirstInvocationKHR;
+		}
+		if (!found)
+			continue;
+
+		// Up the dominator tree: a two-way branch holds the block when its merge
+		// (for a branch without one, the merge of its loop) is not between the
+		// branch and the block.
+		SmallVector<uint32_t> between;
+		bool inside = false;
+		uint32_t child_id = block_id;
+		while (child_id != func.entry_block)
+		{
+			uint32_t header_id = cfg.get_immediate_dominator(child_id);
+			if (header_id == 0 || header_id == child_id)
+				break;
+			between.push_back(child_id);
+			auto &header = get<SPIRBlock>(header_id);
+			if (header.terminator == SPIRBlock::Select && header.merge != SPIRBlock::MergeLoop)
+			{
+				uint32_t merge_id = 0;
+				if (header.merge == SPIRBlock::MergeSelection)
+					merge_id = header.next_block;
+				else if (header.loop_dominator != BlockID(SPIRBlock::NoDominator) && header.loop_dominator != BlockID(0))
+					merge_id = get<SPIRBlock>(header.loop_dominator).merge_block;
+				if (find(begin(between), end(between), merge_id) == end(between))
+				{
+					subgroup_mask_branches.insert(header_id);
+					inside = true;
+				}
+			}
+			child_id = header_id;
+		}
+		needs_lane = needs_lane || (inside && elect);
+		needs_size = needs_size || (inside && (elect || first_lane));
+	}
+
+	if (needs_lane)
+		needs_subgroup_invocation_id = true;
+	if (needs_size)
+		needs_subgroup_size = true;
+}
+
+// Before a branch analyze_subgroup_branch_masks() chose: the invocations of the
+// current set that take its true side.
+bool CompilerMSL::begin_subgroup_branch_masks(BlockID from, uint32_t cond, string &true_mask, string &false_mask)
+{
+	if (subgroup_mask_branches.count(from) == 0)
+		return false;
+
+	add_spv_func_and_recompile(SPVFuncImplSubgroupBallot);
+	auto mask_name = join("_", from, "_sgmask");
+	if (subgroup_branch_masks.empty())
+	{
+		statement("uint4 ", mask_name, " = spvSubgroupBallot(", to_expression(cond), ");");
+		false_mask = join("~", mask_name);
+	}
+	else
+	{
+		auto &outer = subgroup_branch_masks.back();
+		statement("uint4 ", mask_name, " = ", outer, " & spvSubgroupBallot(", to_expression(cond), ");");
+		false_mask = join("(", outer, " & ~", mask_name, ")");
+	}
+	true_mask = mask_name;
+	return true;
+}
+
+// The lowest lane of the current set among the executing invocations.
+string CompilerMSL::subgroup_branch_first_lane()
+{
+	add_spv_func_and_recompile(SPVFuncImplSubgroupBallot);
+	add_spv_func_and_recompile(SPVFuncImplSubgroupFirstActive);
+	return join("spvSubgroupFirstActive(spvSubgroupBallot(true) & ", subgroup_branch_masks.back(), ", ",
+	            to_expression(builtin_subgroup_size_id), ")");
+}
+
 void CompilerMSL::emit_subgroup_op(const Instruction &i)
 {
 	const uint32_t *ops = stream(i);
@@ -23355,9 +23514,15 @@ void CompilerMSL::emit_subgroup_op(const Instruction &i)
 
 	switch (op)
 	{
+	// Inside a branch analyze_subgroup_branch_masks() chose, an elect, a broadcast
+	// of the first invocation and a ballot answer for the set of the side.
 	case OpGroupNonUniformElect:
 		if (msl_options.use_quadgroup_operation())
 			emit_op(result_type, id, "quad_is_first()", false);
+		else if (!subgroup_branch_masks.empty() && builtin_subgroup_invocation_id_id && builtin_subgroup_size_id)
+			emit_op(result_type, id,
+			        join("(", to_expression(builtin_subgroup_invocation_id_id), " == ", subgroup_branch_first_lane(), ")"),
+			        false);
 		else
 			emit_op(result_type, id, "simd_is_first()", false);
 		break;
@@ -23369,12 +23534,33 @@ void CompilerMSL::emit_subgroup_op(const Instruction &i)
 
 	case OpGroupNonUniformBroadcastFirst:
 	case OpSubgroupFirstInvocationKHR:
-		emit_unary_func_op(result_type, id, ops[op_idx], "spvSubgroupBroadcastFirst");
+		if (!subgroup_branch_masks.empty() && builtin_subgroup_size_id)
+		{
+			add_spv_func_and_recompile(SPVFuncImplSubgroupShuffle);
+			bool forward = should_forward(ops[op_idx]);
+			emit_op(result_type, id,
+			        join("spvSubgroupShuffle(", to_unpacked_expression(ops[op_idx]), ", ",
+			             subgroup_branch_first_lane(), ")"),
+			        forward);
+			inherit_expression_dependencies(id, ops[op_idx]);
+		}
+		else
+			emit_unary_func_op(result_type, id, ops[op_idx], "spvSubgroupBroadcastFirst");
 		break;
 
 	case OpGroupNonUniformBallot:
 	case OpSubgroupBallotKHR:
-		emit_unary_func_op(result_type, id, ops[op_idx], "spvSubgroupBallot");
+		if (!subgroup_branch_masks.empty())
+		{
+			bool forward = should_forward(ops[op_idx]);
+			emit_op(result_type, id,
+			        join("(spvSubgroupBallot(", to_unpacked_expression(ops[op_idx]), ") & ",
+			             subgroup_branch_masks.back(), ")"),
+			        forward);
+			inherit_expression_dependencies(id, ops[op_idx]);
+		}
+		else
+			emit_unary_func_op(result_type, id, ops[op_idx], "spvSubgroupBallot");
 		break;
 
 	case OpGroupNonUniformInverseBallot:

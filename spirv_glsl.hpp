@@ -736,6 +736,15 @@ protected:
 	void branch(BlockID from, BlockID to);
 	void branch_to_continue(BlockID from, BlockID to);
 	void branch(BlockID from, uint32_t cond, BlockID true_block, BlockID false_block);
+	// A backend that restricts the sub-group operations inside a two-way branch
+	// to the invocations that take each side declares those sets before the
+	// branch and returns true with their expressions; each one stays on
+	// subgroup_branch_masks while the code of its side is emitted.
+	virtual bool begin_subgroup_branch_masks(BlockID, uint32_t, std::string &, std::string &)
+	{
+		return false;
+	}
+	SmallVector<std::string> subgroup_branch_masks;
 	void flush_phi(BlockID from, BlockID to);
 	void flush_variable_declaration(uint32_t id);
 	void flush_undeclared_variables(SPIRBlock &block);
