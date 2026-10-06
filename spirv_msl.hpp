@@ -1515,6 +1515,8 @@ protected:
 	// [appgl-local] The copy-out access chain of a flattened mesh output member.
 	void record_mesh_output_member_access(const SPIRType &ib_type, uint32_t ib_mbr_idx,
 	                                      const std::string &var_name, const std::string &chain);
+	// [appgl-local] Whether a mesh function keeps its outputs in thread memory.
+	bool mesh_outputs_in_thread_memory() const;
 	void add_variable_to_interface_block(StorageClass storage, const std::string &ib_var_ref, SPIRType &ib_type,
 	                                     SPIRVariable &var, InterfaceBlockMeta &meta);
 	void add_composite_variable_to_interface_block(StorageClass storage, const std::string &ib_var_ref,
