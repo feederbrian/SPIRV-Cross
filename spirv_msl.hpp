@@ -1524,6 +1524,8 @@ protected:
 	// [appgl-local] Primitives culled by the cull distances of mesh vertices.
 	void add_mesh_primitive_cull();
 	void emit_mesh_primitive_cull(const SPIRType &type_prim);
+	// [appgl-local] Point and line output whose culled primitives are left out.
+	bool mesh_culls_by_omission() const;
 	// [appgl-local] Mesh outputs kept in thread memory by the invocations that
 	// own their elements.
 	void analyze_mesh_output_owners();

@@ -28503,6 +28503,31 @@ void CompilerMSL::emit_mesh_primitive_cull(const SPIRType &type_prim)
 	statement(member, " = ", member, planes, ";");
 }
 
+// [appgl-local] Metal states that a primitive whose [[primitive_culled]]
+// value is true is not rendered (MSL Table 2.12), and for triangles that is
+// what happens. For points and lines the GPUs measured take the value at a
+// third of the index position instead: the value of primitive k removes the
+// points 3k to 3k + 2, and the lines with an index at positions 3k to
+// 3k + 2, whatever those primitives' own values are. A mesh function with
+// point or line output whose primitives can be culled (the shader writes
+// gl_CullPrimitiveEXT, or cull distances: add_mesh_primitive_cull()) does
+// not rely on the value: emit_mesh_outputs() leaves the culled primitives
+// out of the mesh.
+bool CompilerMSL::mesh_culls_by_omission() const
+{
+	if (get_execution_model() != ExecutionModelMeshEXT || mesh_out_per_primitive == 0 ||
+	    builtin_mesh_primitive_indices_id == 0 || get_entry_point().flags.get(ExecutionModeOutputTrianglesEXT))
+		return false;
+	auto &type = get<SPIRType>(mesh_out_per_primitive);
+	for (uint32_t i = 0; i < uint32_t(type.member_types.size()); i++)
+	{
+		BuiltIn builtin = BuiltInMax;
+		if (is_member_builtin(type, i, &builtin) && builtin == BuiltInCullPrimitiveEXT)
+			return true;
+	}
+	return false;
+}
+
 // [appgl-local] Metal counts the threadgroup memory of a mesh function
 // against its threadgroup limit (32,768 bytes on these GPUs), and that memory
 // plus the mesh output against a second limit (61,440 bytes, measured), so
@@ -28902,6 +28927,15 @@ void CompilerMSL::analyze_mesh_output_owners()
 				cross_reads.insert(get_extended_member_decoration(mesh_out_per_vertex, k, SPIRVCrossDecorationInterfaceOrigID));
 		}
 	}
+	// So do the indices and the per-primitive outputs when invocation 0 copies
+	// every primitive (mesh_culls_by_omission()).
+	if (mesh_culls_by_omission())
+	{
+		cross_reads.insert(builtin_mesh_primitive_indices_id);
+		auto &type = get<SPIRType>(mesh_out_per_primitive);
+		for (uint32_t k = 0; k < uint32_t(type.member_types.size()); k++)
+			cross_reads.insert(get_extended_member_decoration(mesh_out_per_primitive, k, SPIRVCrossDecorationInterfaceOrigID));
+	}
 	for (uint32_t v : outputs)
 	{
 		auto &type = get_variable_data_type(get<SPIRVariable>(v));
@@ -29027,7 +29061,11 @@ void CompilerMSL::emit_mesh_outputs()
 	begin_scope();
 	statement("return;");
 	end_scope();
-	statement("spvMesh.set_primitive_count(spvMeshSizes.y);");
+	// [appgl-local] See mesh_culls_by_omission(): the count is then the number
+	// of primitives invocation 0 keeps, set below.
+	const bool cull_by_omission = mesh_culls_by_omission();
+	if (!cull_by_omission)
+		statement("spvMesh.set_primitive_count(spvMeshSizes.y);");
 
 	statement("const uint spvThreadCount [[maybe_unused]] = (gl_WorkGroupSize.x * gl_WorkGroupSize.y * gl_WorkGroupSize.z);");
 
@@ -29146,7 +29184,17 @@ void CompilerMSL::emit_mesh_outputs()
 
 	if (mesh_out_per_primitive != 0 || builtin_mesh_primitive_indices_id != 0)
 	{
-		if (num_invocations < mode.output_primitives)
+		// [appgl-local] See mesh_culls_by_omission(): invocation 0 copies the
+		// primitives that are not culled, in their order, to the slots spvPO,
+		// and sets the count. The other invocations copy vertices only.
+		if (cull_by_omission)
+		{
+			statement("if (gl_LocalInvocationIndex == 0)");
+			begin_scope();
+			statement("uint spvPO = 0u;");
+			statement("for (uint spvPI = 0u; spvPI < spvMeshSizes.y; spvPI++)");
+		}
+		else if (num_invocations < mode.output_primitives)
 		{
 			statement("for (uint spvPI = gl_LocalInvocationIndex; spvPI < spvMeshSizes.y; spvPI += spvThreadCount)");
 		}
@@ -29160,7 +29208,7 @@ void CompilerMSL::emit_mesh_outputs()
 
 		begin_scope();
 
-		if (builtin_mesh_primitive_indices_id != 0)
+		if (builtin_mesh_primitive_indices_id != 0 && !cull_by_omission)
 		{
 			if (mode.flags.get(ExecutionModeOutputTrianglesEXT))
 			{
@@ -29240,10 +29288,43 @@ void CompilerMSL::emit_mesh_outputs()
 			}
 			// [appgl-local] See add_mesh_primitive_cull().
 			emit_mesh_primitive_cull(type_prim);
-			statement("spvMesh.set_primitive(spvPI, spvP);");
+			if (cull_by_omission)
+			{
+				// [appgl-local] A kept primitive's value is false, which every
+				// topology renders.
+				for (uint32_t index = 0; index < uint32_t(type_prim.member_types.size()); ++index)
+				{
+					BuiltIn builtin = BuiltInMax;
+					if (is_member_builtin(type_prim, index, &builtin) && builtin == BuiltInCullPrimitiveEXT)
+					{
+						statement("if (spvP.", to_member_name(type_prim, index), ")");
+						begin_scope();
+						statement("continue;");
+						end_scope();
+					}
+				}
+				if (mode.flags.get(ExecutionModeOutputLinesEXT))
+				{
+					statement("spvMesh.set_index(spvPO * 2u + 0u, gl_PrimitiveLineIndicesEXT[spvPI].x);");
+					statement("spvMesh.set_index(spvPO * 2u + 1u, gl_PrimitiveLineIndicesEXT[spvPI].y);");
+				}
+				else
+				{
+					statement("spvMesh.set_index(spvPO, gl_PrimitivePointIndicesEXT[spvPI]);");
+				}
+				statement("spvMesh.set_primitive(spvPO, spvP);");
+				statement("spvPO++;");
+			}
+			else
+				statement("spvMesh.set_primitive(spvPI, spvP);");
 		}
 
 		end_scope();
+		if (cull_by_omission)
+		{
+			statement("spvMesh.set_primitive_count(spvPO);");
+			end_scope();
+		}
 	}
 }
 
