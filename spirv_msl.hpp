@@ -1519,6 +1519,9 @@ protected:
 	bool mesh_outputs_in_thread_memory() const;
 	// [appgl-local] A position member for a mesh vertex type without one.
 	void add_mesh_vertex_position();
+	// [appgl-local] Primitives culled by the cull distances of mesh vertices.
+	void add_mesh_primitive_cull();
+	void emit_mesh_primitive_cull(const SPIRType &type_prim);
 	void add_variable_to_interface_block(StorageClass storage, const std::string &ib_var_ref, SPIRType &ib_type,
 	                                     SPIRVariable &var, InterfaceBlockMeta &meta);
 	void add_composite_variable_to_interface_block(StorageClass storage, const std::string &ib_var_ref,
