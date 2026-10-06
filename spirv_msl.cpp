@@ -2258,6 +2258,8 @@ string CompilerMSL::compile()
 	{
 		mesh_out_per_vertex = add_meshlet_block(false);
 		mesh_out_per_primitive = add_meshlet_block(true);
+		// [appgl-local] See add_mesh_vertex_position().
+		add_mesh_vertex_position();
 	}
 
 	// Metal vertex functions that define no output must disable rasterization and return void.
@@ -27785,6 +27787,40 @@ bool CompilerMSL::mesh_outputs_in_thread_memory() const
 	if (mode.flags.get(ExecutionModeLocalSizeId))
 		return false;
 	return mode.workgroup_size.x == 1 && mode.workgroup_size.y == 1 && mode.workgroup_size.z == 1;
+}
+
+// [appgl-local] Metal's mesh vertex type must hold a member with the
+// [[position]] attribute (MSL 2.20.2), and GLSL leaves gl_Position undefined
+// when the shader never writes it. A mesh function with per-vertex outputs
+// and no gl_Position written gets a position member that no output feeds:
+// the copy to the mesh starts every vertex from zeros and leaves it so.
+void CompilerMSL::add_mesh_vertex_position()
+{
+	if (get_execution_model() != ExecutionModelMeshEXT || mesh_out_per_vertex == 0)
+		return;
+	{
+		auto &type = get<SPIRType>(mesh_out_per_vertex);
+		for (uint32_t i = 0; i < uint32_t(type.member_types.size()); i++)
+		{
+			BuiltIn builtin = BuiltInMax;
+			if (is_member_builtin(type, i, &builtin) && builtin == BuiltInPosition)
+				return;
+		}
+	}
+
+	uint32_t type_id = ir.increase_bound_by(1);
+	SPIRType vec4_type { OpTypeVector };
+	vec4_type.basetype = SPIRType::Float;
+	vec4_type.width = 32;
+	vec4_type.vecsize = 4;
+	set<SPIRType>(type_id, vec4_type);
+
+	auto &type = get<SPIRType>(mesh_out_per_vertex);
+	uint32_t index = uint32_t(type.member_types.size());
+	type.member_types.push_back(type_id);
+	set_member_name(type.self, index, builtin_to_glsl(BuiltInPosition, StorageClassOutput));
+	set_member_decoration(type.self, index, DecorationBuiltIn, BuiltInPosition);
+	active_output_builtins.set(BuiltInPosition);
 }
 
 // [appgl-local] emit_mesh_outputs() copies each member of the per-vertex and
