@@ -27888,6 +27888,17 @@ void CompilerMSL::emit_mesh_outputs()
 			}
 
 			statement("spvV.", to_member_name(type_vert, index), " = ", to_name(orig_var), "[spvVI]", access, ";");
+			// [appgl-local] GL clips z to [-w, w] and Metal to [0, w]. Under this
+			// option emit_fixup() maps the position of a vertex-like function, and
+			// the geometry-as-mesh copy each vertex it copies; a mesh function's
+			// position is mapped here, in the copy to the mesh, so that the
+			// shader's own reads of gl_Position return what it wrote. The copy is
+			// the same for outputs in threadgroup or in thread memory.
+			if (options.vertex.fixup_clipspace && builtin == BuiltInPosition)
+			{
+				const std::string pos = "spvV." + to_member_name(type_vert, index);
+				statement(pos, ".z = (", pos, ".z + ", pos, ".w) * 0.5;       // Adjust clip-space for Metal");
+			}
 			if (options.vertex.flip_vert_y && builtin == BuiltInPosition)
 			{
 				statement("spvV.", to_member_name(type_vert, index), ".y = -(", "spvV.",
