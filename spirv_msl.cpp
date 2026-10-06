@@ -22262,7 +22262,29 @@ void CompilerMSL::fix_up_shader_inputs_outputs()
 				});
 				break;
 			case BuiltInViewIndex:
-				if (!msl_options.multiview)
+				if (get_execution_model() == ExecutionModelMeshEXT &&
+				    (!msl_options.multiview || msl_options.view_index_from_device_index ||
+				     !msl_options.multiview_layered_rendering))
+				{
+					// [appgl-local] A mesh function passes the built-ins it uses by reference
+					// to the shader's own main function (emit_mesh_entry_point), whose
+					// parameter has the variable's type: the view index is a mutable local
+					// of that type here, as the emulated draw index is. Its value is the
+					// one the forms below give a const local: 0 without multiview, the
+					// device index, or the first word of the view mask when the views are
+					// drawn one at a time.
+					entry_func.fixup_hooks_in.push_back([=]() {
+						auto &view_type = get_variable_data_type(get<SPIRVariable>(var_id));
+						std::string value = "0";
+						if (msl_options.multiview && msl_options.view_index_from_device_index)
+							value = convert_to_string(msl_options.device_index);
+						else if (msl_options.multiview)
+							value = join(to_expression(view_mask_buffer_id), "[0]");
+						statement(type_to_glsl(view_type), " ", to_expression(var_id), " = ",
+						          type_to_glsl(view_type), "(", value, ");");
+					});
+				}
+				else if (!msl_options.multiview)
 				{
 					// According to the Vulkan spec, when not running under a multiview
 					// render pass, ViewIndex is 0.
