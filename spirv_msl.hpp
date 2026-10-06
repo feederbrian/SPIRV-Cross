@@ -1305,6 +1305,8 @@ protected:
 		SPVFuncImplSubgroupScanLogical,
 		// [appgl-local] The arithmetic group operations on emulated doubles.
 		SPVFuncImplSubgroupArithmeticDf64,
+		// [appgl-local] A mesh output array holding the elements one invocation owns.
+		SPVFuncImplMeshOwnerArray,
 	};
 
 	// If the underlying resource has been used for comparison then duplicate loads of that resource must be too
@@ -1522,6 +1524,11 @@ protected:
 	// [appgl-local] Primitives culled by the cull distances of mesh vertices.
 	void add_mesh_primitive_cull();
 	void emit_mesh_primitive_cull(const SPIRType &type_prim);
+	// [appgl-local] Mesh outputs kept in thread memory by the invocations that
+	// own their elements.
+	void analyze_mesh_output_owners();
+	uint32_t mesh_output_owner_stride(uint32_t id);
+	uint32_t mesh_layout_size(const SPIRType &type, bool tail_padding, uint32_t *alignment = nullptr) const;
 	void add_variable_to_interface_block(StorageClass storage, const std::string &ib_var_ref, SPIRType &ib_type,
 	                                     SPIRVariable &var, InterfaceBlockMeta &meta);
 	void add_composite_variable_to_interface_block(StorageClass storage, const std::string &ib_var_ref,
@@ -1707,6 +1714,11 @@ protected:
 	// [appgl-local] (block type id << 32 | member index) -> the access after the
 	// variable name, for the mesh copy-out (record_mesh_output_member_access).
 	std::unordered_map<uint64_t, std::string> mesh_output_member_access;
+	// [appgl-local] The mesh outputs kept in thread memory by their owners, and
+	// the work group size that maps an element to its owner
+	// (analyze_mesh_output_owners()).
+	std::unordered_set<uint32_t> mesh_owner_outputs;
+	uint32_t mesh_owner_stride = 0;
 	uint32_t builtin_frag_depth_id = 0;
 	uint32_t swizzle_buffer_id = 0;
 	uint32_t buffer_size_buffer_id = 0;
