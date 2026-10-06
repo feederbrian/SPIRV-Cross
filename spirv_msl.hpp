@@ -1517,6 +1517,8 @@ protected:
 	                                      const std::string &var_name, const std::string &chain);
 	// [appgl-local] Whether a mesh function keeps its outputs in thread memory.
 	bool mesh_outputs_in_thread_memory() const;
+	// [appgl-local] A position member for a mesh vertex type without one.
+	void add_mesh_vertex_position();
 	void add_variable_to_interface_block(StorageClass storage, const std::string &ib_var_ref, SPIRType &ib_type,
 	                                     SPIRVariable &var, InterfaceBlockMeta &meta);
 	void add_composite_variable_to_interface_block(StorageClass storage, const std::string &ib_var_ref,
