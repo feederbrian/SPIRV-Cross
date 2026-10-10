@@ -9989,6 +9989,73 @@ void CompilerMSL::emit_custom_functions()
 			statement("");
 			break;
 
+		// [appgl-local] GLSL defines the normalized pack functions per component as
+		// round(clamp(c, 0, +1) * 255.0) (packUnorm4x8; -1 and 127.0 for packSnorm4x8, 65535.0 and
+		// 32767.0 for the 2x16 forms), the product a single-precision operation. Metal's
+		// pack_float_to_* functions convert the exact product, so where the single-precision product
+		// lands on a tie (0.9 * 255 is 229.5 in single precision) they round the other way. These
+		// helpers evaluate the GLSL formula, ties to even. The clamp tests the bit patterns, so an
+		// infinite or NaN argument, a constant one included, never reaches a floating-point operation
+		// (NaN gives 0, as Metal's own conversions do), and each body is compiled in Metal's safe
+		// math mode.
+		case SPVFuncImplPackUnorm4x8:
+			statement("// Implementation of the GLSL packUnorm4x8() function: round(clamp(c, 0, +1) * 255.0), ties to even");
+			statement("inline uint spvPackUnorm4x8(float4 v)");
+			begin_scope();
+			statement("#pragma METAL fp math_mode(safe)");
+			statement("uint4 bits = as_type<uint4>(v);");
+			statement("float4 c = select(v, float4(0.0f), bits > 0x7f800000u);");
+			statement("c = select(c, float4(1.0f), (bits - 0x3f800000u) <= 0x40000000u);");
+			statement("uint4 b = uint4(rint(c * 255.0f));");
+			statement("return b.x | (b.y << 8) | (b.z << 16) | (b.w << 24);");
+			end_scope();
+			statement("");
+			break;
+
+		case SPVFuncImplPackSnorm4x8:
+			statement("// Implementation of the GLSL packSnorm4x8() function: round(clamp(c, -1, +1) * 127.0), ties to even");
+			statement("inline uint spvPackSnorm4x8(float4 v)");
+			begin_scope();
+			statement("#pragma METAL fp math_mode(safe)");
+			statement("uint4 bits = as_type<uint4>(v);");
+			statement("uint4 mag = bits & 0x7fffffffu;");
+			statement("float4 c = select(v, select(float4(1.0f), float4(-1.0f), bits > 0x7fffffffu), (mag - 0x3f800000u) <= 0x40000000u);");
+			statement("c = select(c, float4(0.0f), mag > 0x7f800000u);");
+			statement("int4 b = int4(rint(c * 127.0f)) & 0xff;");
+			statement("return uint(b.x) | (uint(b.y) << 8) | (uint(b.z) << 16) | (uint(b.w) << 24);");
+			end_scope();
+			statement("");
+			break;
+
+		case SPVFuncImplPackUnorm2x16:
+			statement("// Implementation of the GLSL packUnorm2x16() function: round(clamp(c, 0, +1) * 65535.0), ties to even");
+			statement("inline uint spvPackUnorm2x16(float2 v)");
+			begin_scope();
+			statement("#pragma METAL fp math_mode(safe)");
+			statement("uint2 bits = as_type<uint2>(v);");
+			statement("float2 c = select(v, float2(0.0f), bits > 0x7f800000u);");
+			statement("c = select(c, float2(1.0f), (bits - 0x3f800000u) <= 0x40000000u);");
+			statement("uint2 b = uint2(rint(c * 65535.0f));");
+			statement("return b.x | (b.y << 16);");
+			end_scope();
+			statement("");
+			break;
+
+		case SPVFuncImplPackSnorm2x16:
+			statement("// Implementation of the GLSL packSnorm2x16() function: round(clamp(c, -1, +1) * 32767.0), ties to even");
+			statement("inline uint spvPackSnorm2x16(float2 v)");
+			begin_scope();
+			statement("#pragma METAL fp math_mode(safe)");
+			statement("uint2 bits = as_type<uint2>(v);");
+			statement("uint2 mag = bits & 0x7fffffffu;");
+			statement("float2 c = select(v, select(float2(1.0f), float2(-1.0f), bits > 0x7fffffffu), (mag - 0x3f800000u) <= 0x40000000u);");
+			statement("c = select(c, float2(0.0f), mag > 0x7f800000u);");
+			statement("int2 b = int2(rint(c * 32767.0f)) & 0xffff;");
+			statement("return uint(b.x) | (uint(b.y) << 16);");
+			end_scope();
+			statement("");
+			break;
+
 		case SPVFuncImplSSign:
 			statement("// Implementation of the GLSL sign() function for integer types");
 			statement("template<typename T, typename E = typename enable_if<is_integral<T>::value>::type>");
@@ -17341,17 +17408,19 @@ void CompilerMSL::emit_glsl_op(uint32_t result_type, uint32_t id, uint32_t eop, 
 		emit_unary_func_op_cast(result_type, id, args[0], "spvFindUMSB", uint_type, uint_type);
 		break;
 
+	// [appgl-local] see SPVFuncImplPackUnorm4x8: the GLSL formula rounds the single-precision
+	// product, which Metal's pack_float_to_* functions do not.
 	case GLSLstd450PackSnorm4x8:
-		emit_unary_func_op(result_type, id, args[0], "pack_float_to_snorm4x8");
+		emit_unary_func_op(result_type, id, args[0], "spvPackSnorm4x8");
 		break;
 	case GLSLstd450PackUnorm4x8:
-		emit_unary_func_op(result_type, id, args[0], "pack_float_to_unorm4x8");
+		emit_unary_func_op(result_type, id, args[0], "spvPackUnorm4x8");
 		break;
 	case GLSLstd450PackSnorm2x16:
-		emit_unary_func_op(result_type, id, args[0], "pack_float_to_snorm2x16");
+		emit_unary_func_op(result_type, id, args[0], "spvPackSnorm2x16");
 		break;
 	case GLSLstd450PackUnorm2x16:
-		emit_unary_func_op(result_type, id, args[0], "pack_float_to_unorm2x16");
+		emit_unary_func_op(result_type, id, args[0], "spvPackUnorm2x16");
 		break;
 
 	case GLSLstd450PackHalf2x16:
@@ -26986,6 +27055,14 @@ CompilerMSL::SPVFuncImpl CompilerMSL::OpCodePreprocessor::get_spv_func_impl(Op o
 				return SPVFuncImplSSign;
 			case GLSLstd450Asinh: // [appgl-local]
 				return SPVFuncImplAsinh;
+			case GLSLstd450PackUnorm4x8: // [appgl-local]
+				return SPVFuncImplPackUnorm4x8;
+			case GLSLstd450PackSnorm4x8: // [appgl-local]
+				return SPVFuncImplPackSnorm4x8;
+			case GLSLstd450PackUnorm2x16: // [appgl-local]
+				return SPVFuncImplPackUnorm2x16;
+			case GLSLstd450PackSnorm2x16: // [appgl-local]
+				return SPVFuncImplPackSnorm2x16;
 			case GLSLstd450Reflect:
 			{
 				auto &type = get<SPIRType>(args[0]);

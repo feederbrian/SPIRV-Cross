@@ -1195,6 +1195,10 @@ protected:
 		SPVFuncImplFindUMsb,
 		SPVFuncImplSSign,
 		SPVFuncImplAsinh, // [appgl-local]
+		SPVFuncImplPackUnorm4x8, // [appgl-local]
+		SPVFuncImplPackSnorm4x8, // [appgl-local]
+		SPVFuncImplPackUnorm2x16, // [appgl-local]
+		SPVFuncImplPackSnorm2x16, // [appgl-local]
 		SPVFuncImplArrayCopy,
 		SPVFuncImplArrayCopyMultidim,
 		SPVFuncImplArrayCopyExtendedSrc,
