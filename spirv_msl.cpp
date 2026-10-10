@@ -14190,6 +14190,50 @@ void CompilerMSL::emit_instruction(const Instruction &instruction)
 		break;
 	}
 
+	// [appgl-local] A GLSL signed integer sum, difference or product that overflows is the
+	// low-order bits of the exact result. In MSL, as in C++, signed overflow is undefined and the
+	// Metal compiler simplifies on that assumption (1 + x <= 0 becomes x < 0, false for the
+	// largest int). A signed 32- or 64-bit result is computed in the unsigned type of the same
+	// width, whose arithmetic is modulo 2^n, and reinterpreted with as_type. Narrower results
+	// promote to int in MSL and cannot overflow there; unsigned results are emitted as before.
+	case OpIAdd:
+	case OpISub:
+	case OpIMul:
+	case OpSNegate:
+	{
+		auto &restype = get<SPIRType>(ops[0]);
+		if (restype.basetype != SPIRType::Int && restype.basetype != SPIRType::Int64)
+		{
+			CompilerGLSL::emit_instruction(instruction);
+			break;
+		}
+		auto utype = restype;
+		utype.basetype = to_unsigned_basetype(restype.width);
+		auto as_unsigned = [&](uint32_t operand) -> string {
+			if (expression_type(operand).basetype == utype.basetype)
+				return to_enclosed_unpacked_expression(operand);
+			return join("as_type<", type_to_glsl(utype), ">(", to_unpacked_expression(operand), ")");
+		};
+		string expr;
+		bool forward;
+		if (opcode == OpSNegate)
+		{
+			expr = join("as_type<", type_to_glsl(restype), ">(-", as_unsigned(ops[2]), ")");
+			forward = should_forward(ops[2]);
+		}
+		else
+		{
+			const char *op = opcode == OpIAdd ? " + " : (opcode == OpISub ? " - " : " * ");
+			expr = join("as_type<", type_to_glsl(restype), ">(", as_unsigned(ops[2]), op, as_unsigned(ops[3]), ")");
+			forward = should_forward(ops[2]) && should_forward(ops[3]);
+		}
+		emit_op(ops[0], ops[1], expr, forward);
+		inherit_expression_dependencies(ops[1], ops[2]);
+		if (opcode != OpSNegate)
+			inherit_expression_dependencies(ops[1], ops[3]);
+		break;
+	}
+
 	case OpSMod:
 		MSL_BFOP(spvSMod);
 		break;
