@@ -22931,8 +22931,12 @@ void CompilerMSL::replace_illegal_names()
 		if (!meta)
 			return;
 
+		// [appgl-local] A function is named by an identifier as a variable is: a reserved word (a C++ keyword
+		// or alternative operator token such as `and`, a Metal address space, a sampling option) cannot name
+		// one either, so a function takes the same suffix against the same set.
 		auto &dec = meta->decoration;
-		if (illegal_func_names.find(dec.alias) != end(illegal_func_names))
+		if (illegal_func_names.find(dec.alias) != end(illegal_func_names) ||
+		    keywords.find(dec.alias) != end(keywords))
 			dec.alias += "0";
 	});
 
