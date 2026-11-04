@@ -37,6 +37,8 @@ using namespace std;
 static const uint32_t k_unknown_location = ~0u;
 static const uint32_t k_unknown_component = ~0u;
 static const char *force_inline = "static inline __attribute__((always_inline))";
+// [appgl-local] A function that keeps a real call (CompilerMSL::function_is_inlined).
+static const char *no_inline = "static __attribute__((noinline))";
 
 // Whether the relative shuffles compute the lane they read from the
 // caller's lane index. The entry point must be able to declare that
@@ -17803,6 +17805,51 @@ void CompilerMSL::emit_interface_block(uint32_t ib_var_id)
 
 // Emits the declaration signature of the specified function.
 // If this is the entry point function, Metal-specific return value and function arguments are added.
+// [appgl-local] The SPIR-V instructions a function amounts to once every call it makes,
+// directly or not, is replaced by the callee's body: one per instruction and per block,
+// plus the callee's count for each call (saturating). Each function is counted once.
+uint64_t CompilerMSL::inlined_instruction_count(const SPIRFunction &func)
+{
+	auto itr = inlined_instruction_counts.find(func.self);
+	if (itr != end(inlined_instruction_counts))
+		return itr->second;
+
+	// Shaders cannot recurse; inside a call cycle, should one occur, the count is unbounded.
+	inlined_instruction_counts[func.self] = UINT64_MAX;
+	uint64_t count = 0;
+	auto add = [&count](uint64_t n) { count = n > UINT64_MAX - count ? UINT64_MAX : count + n; };
+	for (auto block_id : func.blocks)
+	{
+		auto &block = get<SPIRBlock>(block_id);
+		add(block.ops.size() + 1);
+		for (auto &i : block.ops)
+			if (static_cast<Op>(i.op) == OpFunctionCall && i.length >= 3)
+				add(inlined_instruction_count(get<SPIRFunction>(stream(i)[2])));
+	}
+
+	inlined_instruction_counts[func.self] = count;
+	return count;
+}
+
+// [appgl-local] Every function is emitted force-inline, so the Metal compiler copies a
+// body once for every call path that reaches it: a call tree whose functions each call
+// the next one twice doubles with each level, and the compile does not finish. When the
+// entry point fully inlined would exceed 16,384 instructions, a function that would
+// itself exceed 1,024 keeps a real call instead (noinline), unless it or a function it
+// calls uses derivatives, implicit-LOD sampling, sub-group operations or a control
+// barrier (function_is_control_dependent): those stay inline. At or below 16,384 the
+// emitted text is unchanged.
+bool CompilerMSL::function_is_inlined(const SPIRFunction &func)
+{
+	const uint64_t shader_budget = 1u << 14;
+	const uint64_t function_budget = 1u << 10;
+	if (inlined_instruction_count(get<SPIRFunction>(ir.default_entry_point)) <= shader_budget)
+		return true;
+	if (inlined_instruction_count(func) <= function_budget)
+		return true;
+	return function_is_control_dependent(func);
+}
+
 void CompilerMSL::emit_function_prototype(SPIRFunction &func, const Bitset &)
 {
 	if (func.self != ir.default_entry_point)
@@ -17814,8 +17861,10 @@ void CompilerMSL::emit_function_prototype(SPIRFunction &func, const Bitset &)
 	processing_entry_point = func.self == ir.default_entry_point;
 
 	// Metal helper functions must be static force-inline otherwise they will cause problems when linked together in a single Metallib.
+	// [appgl-local] Static either way; a function whose inlined copies would be too many keeps a
+	// real call (function_is_inlined).
 	if (!processing_entry_point)
-		statement(force_inline);
+		statement(function_is_inlined(func) ? force_inline : no_inline);
 
 	auto &type = get<SPIRType>(func.return_type);
 
