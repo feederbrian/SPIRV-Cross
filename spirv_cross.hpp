@@ -770,6 +770,9 @@ protected:
 	void flush_all_aliased_variables();
 	void register_global_read_dependencies(const SPIRBlock &func, uint32_t id);
 	void register_global_read_dependencies(const SPIRFunction &func, uint32_t id);
+	// [appgl-local] As above; `examined` holds the functions already examined for `id`.
+	void register_global_read_dependencies(const SPIRBlock &block, uint32_t id,
+	                                       std::unordered_set<uint32_t> &examined);
 	std::unordered_set<uint32_t> invalid_expressions;
 
 	void update_name_cache(std::unordered_set<std::string> &cache, std::string &name);
@@ -784,6 +787,10 @@ protected:
 	bool block_is_pure(const SPIRBlock &block);
 	bool function_is_control_dependent(const SPIRFunction &func);
 	bool block_is_control_dependent(const SPIRBlock &block);
+	// [appgl-local] The answers of function_is_pure and function_is_control_dependent per
+	// function, for one emission pass.
+	std::unordered_map<uint32_t, bool> function_purity;
+	std::unordered_map<uint32_t, bool> function_control_dependence;
 
 	bool execution_is_branchless(const SPIRBlock &from, const SPIRBlock &to) const;
 	bool execution_is_direct_branch(const SPIRBlock &from, const SPIRBlock &to) const;
@@ -841,6 +848,16 @@ protected:
 			return true;
 		}
 
+		// [appgl-local] Whether a function body that an earlier call of this traversal has
+		// walked is walked again for another call. A handler returns false when a second
+		// walk cannot change what it records; the traversal then walks each body once,
+		// instead of once for every call path that reaches it (exponential in the depth of a
+		// call tree whose functions each call the next one more than once).
+		virtual bool walk_function_again(const SPIRFunction &)
+		{
+			return true;
+		}
+
 		virtual void set_current_block(const SPIRBlock &)
 		{
 		}
@@ -863,6 +880,8 @@ protected:
 		}
 
 		Compiler &compiler;
+		// [appgl-local] The functions whose bodies this traversal has walked.
+		std::unordered_set<uint32_t> walked_functions;
 		std::unordered_map<uint32_t, uint32_t> result_types;
 		const SPIRType *get_expression_result_type(uint32_t id) const;
 		bool enable_result_types = false;
@@ -894,6 +913,11 @@ protected:
 		}
 
 		bool handle(Op opcode, const uint32_t *args, uint32_t length) override;
+		// [appgl-local] A range is recorded the first time its member is reached.
+		bool walk_function_again(const SPIRFunction &) override
+		{
+			return false;
+		}
 
 		SmallVector<BufferRange> &ranges;
 		uint32_t id;
@@ -910,6 +934,11 @@ protected:
 		}
 
 		bool handle(Op opcode, const uint32_t *args, uint32_t length) override;
+		// [appgl-local] A body names the same variables on every walk.
+		bool walk_function_again(const SPIRFunction &) override
+		{
+			return false;
+		}
 
 		std::unordered_set<VariableID> &variables;
 	};
@@ -958,10 +987,24 @@ protected:
 		void add_if_builtin(uint32_t id);
 		void add_if_builtin_or_block(uint32_t id);
 		void add_if_builtin(uint32_t id, bool allow_blocks);
+
+		// [appgl-local] The built-in sets are unions, but the clip and cull distance counts
+		// keep the size of the last such array reached: a call tree an operand of which
+		// names a variable holding one is walked again.
+		bool walk_function_again(const SPIRFunction &func) override;
+		bool type_holds_distance(uint32_t type_id);
+		std::unordered_map<uint32_t, bool> distance_trees;
+		std::unordered_map<uint32_t, bool> distance_types;
 	};
 
 	bool traverse_all_reachable_opcodes(const SPIRBlock &block, OpcodeHandler &handler) const;
 	bool traverse_all_reachable_opcodes(const SPIRFunction &block, OpcodeHandler &handler) const;
+	// [appgl-local] True when `func` or a function its body calls, directly or not, has a
+	// parameter or an instruction that `matches` accepts; a parameter is offered as
+	// OpFunctionParameter with its type and ID. `cache` keeps the answer per function.
+	bool function_tree_matches(const SPIRFunction &func,
+	                           const std::function<bool(Op, const uint32_t *, uint32_t)> &matches,
+	                           std::unordered_map<uint32_t, bool> &cache) const;
 	// This must be an ordered data structure so we always pick the same type aliases.
 	SmallVector<uint32_t> global_struct_cache;
 
@@ -1011,6 +1054,11 @@ protected:
 		{
 		}
 		bool handle(Op opcode, const uint32_t *args, uint32_t length) override;
+		// [appgl-local] A body compares against the same sampled images on every walk.
+		bool walk_function_again(const SPIRFunction &) override
+		{
+			return false;
+		}
 
 		std::unordered_set<uint32_t> dref_combined_samplers;
 	};
@@ -1035,6 +1083,14 @@ protected:
 		bool need_subpass_input = false;
 		bool need_subpass_input_ms = false;
 		void add_dependency(uint32_t dst, uint32_t src);
+
+		// [appgl-local] Comparison state flows only through IDs that hold or reach an image,
+		// a sampler or a sampled image, so a call tree none of whose parameters, result
+		// types or variable operands holds one adds nothing when it is walked again.
+		bool walk_function_again(const SPIRFunction &func) override;
+		bool type_holds_images(uint32_t type_id);
+		std::unordered_map<uint32_t, bool> image_trees;
+		std::unordered_map<uint32_t, bool> image_types;
 	};
 
 	void build_function_control_flow_graphs_and_analyze();
