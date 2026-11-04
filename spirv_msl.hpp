@@ -1307,6 +1307,10 @@ protected:
 	void emit_header() override;
 	void emit_appgl_fp64_emulation_helpers();
 	void emit_function_prototype(SPIRFunction &func, const Bitset &return_flags) override;
+	// [appgl-local] See spirv_msl.cpp.
+	uint64_t inlined_instruction_count(const SPIRFunction &func);
+	bool function_is_inlined(const SPIRFunction &func);
+	std::unordered_map<uint32_t, uint64_t> inlined_instruction_counts;
 	void emit_sampled_image_op(uint32_t result_type, uint32_t result_id, uint32_t image_id, uint32_t samp_id) override;
 	void emit_subgroup_op(const Instruction &i) override;
 	bool begin_subgroup_branch_masks(BlockID from, uint32_t cond, std::string &true_mask,
