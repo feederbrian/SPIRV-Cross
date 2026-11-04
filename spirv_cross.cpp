@@ -3920,6 +3920,18 @@ bool Compiler::StaticExpressionAccessHandler::handle(Op op, const uint32_t *args
 		}
 		break;
 
+	case OpCopyMemory:
+		// [appgl-local] A whole-variable copy into the candidate is a store too; its source is a pointer, which is
+		// not a constant, so a table is never proven from it.
+		if (length < 2)
+			return false;
+		if (args[0] == variable_id)
+		{
+			static_expression = args[1];
+			write_count++;
+		}
+		break;
+
 	case OpLoad:
 	case OpCooperativeMatrixLoadKHR:
 		if (length < 3)
@@ -3933,7 +3945,10 @@ bool Compiler::StaticExpressionAccessHandler::handle(Op op, const uint32_t *args
 	case OpPtrAccessChain:
 		if (length < 3)
 			return false;
-		if (args[2] == variable_id) // If we try to access chain our candidate variable before we store to it, bail.
+		// [appgl-local] An access chain before the store reads the variable uninitialized: bail. One after the
+		// store does not end the scan: a later whole store in the same block (an inout array argument copied back
+		// after a call that also reads an element) must still be counted, or the table drops it.
+		if (args[2] == variable_id && static_expression == 0)
 			return false;
 		break;
 
