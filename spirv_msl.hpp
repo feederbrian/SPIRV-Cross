@@ -1983,6 +1983,11 @@ protected:
 		}
 
 		bool handle(Op opcode, const uint32_t *args, uint32_t length) override;
+		// [appgl-local] What a body needs is the same on every walk (flags and sets).
+		bool walk_function_again(const SPIRFunction &) override
+		{
+			return false;
+		}
 		CompilerMSL::SPVFuncImpl get_spv_func_impl(Op opcode, const uint32_t *args, uint32_t length);
 		void check_resource_write(uint32_t var_id);
 
@@ -2011,6 +2016,11 @@ protected:
 
 		CompilerMSL &self;
 		bool handle(Op opcode, const uint32_t *args, uint32_t) override;
+		// [appgl-local] A body samples the same images on every walk.
+		bool walk_function_again(const SPIRFunction &) override
+		{
+			return false;
+		}
 	};
 
 	// Sorts the members of a SPIRType and associated Meta info based on a settable sorting
