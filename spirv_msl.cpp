@@ -13430,7 +13430,9 @@ uint32_t CompilerMSL::get_interpolant_member_count(const SPIRType &type) const
 // Sets the interface member index for an access chain to a pull-model interpolant: the stage-in member that holds
 // the scalar or vector the chain selects. The stage-in members of an input follow its declaration, the outermost
 // array index slowest and the matrix column fastest, the members of a structure in order, so an index steps over
-// the members one element of its array, or one column of its matrix, is flattened into.
+// the members one element of its array, or one column of its matrix, is flattened into. An array or column index
+// that is not a constant is saved with that step and the number of elements: the member index is then the one of
+// the first element, and the interpolation function chooses among the members the index can select.
 void CompilerMSL::fix_up_interpolant_access_chain(const uint32_t *ops, uint32_t length)
 {
 	auto *var = maybe_get_backing_variable(ops[2]);
@@ -13458,6 +13460,7 @@ void CompilerMSL::fix_up_interpolant_access_chain(const uint32_t *ops, uint32_t 
 	uint32_t interface_index =
 	    has_index ? get_extended_decoration(var->self, SPIRVCrossDecorationInterfaceMemberIndex) : 0;
 	uint32_t offset = 0;
+	SmallVector<InterpolantDynamicIndex> dynamic_indices;
 	for (uint32_t i = 0; i < uint32_t(indices.size()); ++i)
 	{
 		if (is_vector(*type) && !is_array(*type) && is_scalar(result_type))
@@ -13469,23 +13472,32 @@ void CompilerMSL::fix_up_interpolant_access_chain(const uint32_t *ops, uint32_t 
 		}
 
 		auto *c = maybe_get<SPIRConstant>(indices[i]);
-		if (!c || c->specialization)
-			SPIRV_CROSS_THROW("Trying to dynamically index into an array interface variable using pull-model "
-			                  "interpolation. This is currently unsupported.");
-		uint32_t index = c->scalar();
+		bool is_constant = c && !c->specialization;
+		uint32_t index = is_constant ? c->scalar() : 0;
 
 		if (is_array(*type))
 		{
+			uint32_t count = to_array_size_literal(*type);
 			type = &get<SPIRType>(type->parent_type);
-			offset += index * get_interpolant_member_count(*type);
+			uint32_t step = get_interpolant_member_count(*type);
+			if (is_constant)
+				offset += index * step;
+			else
+				dynamic_indices.push_back({ indices[i], step, count });
 		}
 		else if (is_matrix(*type))
 		{
+			uint32_t count = type->columns;
 			type = &get<SPIRType>(type->parent_type);
-			offset += index;
+			if (is_constant)
+				offset += index;
+			else
+				dynamic_indices.push_back({ indices[i], 1, count });
 		}
 		else if (type->basetype == SPIRType::Struct)
 		{
+			if (!is_constant)
+				SPIRV_CROSS_THROW("A structure member index of an access chain to an interpolant is not a constant.");
 			if (!has_index)
 			{
 				// A member of the variable's own structure: the index of its first stage-in member, which is
@@ -13513,6 +13525,75 @@ void CompilerMSL::fix_up_interpolant_access_chain(const uint32_t *ops, uint32_t 
 		return;
 	// Save this to the access chain itself so we can recover it later when calling an interpolation function.
 	set_extended_decoration(ops[1], SPIRVCrossDecorationInterfaceMemberIndex, interface_index + offset);
+	if (dynamic_indices.empty())
+		interpolant_dynamic_indices.erase(ops[1]);
+	else
+		interpolant_dynamic_indices[ops[1]] = std::move(dynamic_indices);
+}
+
+// The interpolation of the pull-model interpolant an access chain selects: the stage-in member with the method call
+// appended (".interpolate_at_centroid()" and the like). When indices of the chain are not constants, it is a choice
+// among the members those indices can select, by the offset they give from the first one.
+string CompilerMSL::to_interpolant_call(uint32_t chain_id, const string &call)
+{
+	auto &ib_type = get_stage_in_struct_type();
+	uint32_t interface_index = get_extended_decoration(chain_id, SPIRVCrossDecorationInterfaceMemberIndex);
+	auto *var = maybe_get_backing_variable(chain_id);
+	auto member_call = [&](uint32_t offset) -> string {
+		uint32_t mbr_idx = interface_index + offset;
+		if (mbr_idx >= uint32_t(ib_type.member_types.size()) || !var ||
+		    get_extended_member_decoration(ib_type.self, mbr_idx, SPIRVCrossDecorationInterfaceOrigID) != var->self)
+			SPIRV_CROSS_THROW("The stage-in member of an interpolant is not one of its variable.");
+		return join(to_name(stage_in_var_id), ".", to_member_name(ib_type, mbr_idx), call);
+	};
+
+	auto itr = interpolant_dynamic_indices.find(chain_id);
+	if (itr == end(interpolant_dynamic_indices))
+		return member_call(0);
+
+	// The offset the indices give, and every value it can take.
+	string selector;
+	SmallVector<uint32_t> offsets = { 0 };
+	for (auto &dyn : itr->second)
+	{
+		string term = join("int(", to_unpacked_expression(dyn.index_id), ")");
+		if (dyn.step != 1)
+			term = join(term, " * ", dyn.step);
+		selector = selector.empty() ? term : join(selector, " + ", term);
+		SmallVector<uint32_t> reached;
+		for (auto offset : offsets)
+			for (uint32_t k = 0; k < dyn.count; k++)
+				reached.push_back(offset + k * dyn.step);
+		offsets = std::move(reached);
+	}
+	sort(begin(offsets), end(offsets));
+	offsets.erase(unique(begin(offsets), end(offsets)), end(offsets));
+
+	// An offset past the last element takes the last member: such an index is out of bounds.
+	string expr = member_call(offsets.back());
+	for (size_t k = offsets.size() - 1; k-- > 0;)
+		expr = join("(", selector, ") == ", offsets[k], " ? ", member_call(offsets[k]), " : ", expr);
+	return join("(", expr, ")");
+}
+
+// Whether the indices of an access chain to an interpolant that are not constants can be forwarded into the
+// interpolation, and, once it is emitted, the dependencies it takes on them.
+bool CompilerMSL::interpolant_indices_forward(uint32_t chain_id)
+{
+	auto itr = interpolant_dynamic_indices.find(chain_id);
+	if (itr != end(interpolant_dynamic_indices))
+		for (auto &dyn : itr->second)
+			if (!should_forward(dyn.index_id))
+				return false;
+	return true;
+}
+
+void CompilerMSL::inherit_interpolant_index_dependencies(uint32_t result_id, uint32_t chain_id)
+{
+	auto itr = interpolant_dynamic_indices.find(chain_id);
+	if (itr != end(interpolant_dynamic_indices))
+		for (auto &dyn : itr->second)
+			inherit_expression_dependencies(result_id, dyn.index_id);
 }
 
 
@@ -17337,7 +17418,6 @@ void CompilerMSL::emit_glsl_op(uint32_t result_type, uint32_t id, uint32_t eop, 
 		// We can't just emit the expression normally, because the qualified name contains a call to the default
 		// interpolate method, or refers to a local variable. We saved the interface index we need; use it to construct
 		// the base for the method call.
-		uint32_t interface_index = get_extended_decoration(args[0], SPIRVCrossDecorationInterfaceMemberIndex);
 		string component;
 		if (has_extended_decoration(args[0], SPIRVCrossDecorationInterpolantComponentExpr))
 		{
@@ -17348,16 +17428,14 @@ void CompilerMSL::emit_glsl_op(uint32_t result_type, uint32_t id, uint32_t eop, 
 			else
 				component = join(".", index_to_swizzle(c->scalar()));
 		}
-		emit_op(result_type, id,
-		        join(to_name(stage_in_var_id), ".", to_member_name(get_stage_in_struct_type(), interface_index),
-		             ".interpolate_at_centroid()", component),
-		        should_forward(args[0]));
+		emit_op(result_type, id, join(to_interpolant_call(args[0], ".interpolate_at_centroid()"), component),
+		        should_forward(args[0]) && interpolant_indices_forward(args[0]));
+		inherit_interpolant_index_dependencies(id, args[0]);
 		break;
 	}
 
 	case GLSLstd450InterpolateAtSample:
 	{
-		uint32_t interface_index = get_extended_decoration(args[0], SPIRVCrossDecorationInterfaceMemberIndex);
 		string component;
 		if (has_extended_decoration(args[0], SPIRVCrossDecorationInterpolantComponentExpr))
 		{
@@ -17369,15 +17447,15 @@ void CompilerMSL::emit_glsl_op(uint32_t result_type, uint32_t id, uint32_t eop, 
 				component = join(".", index_to_swizzle(c->scalar()));
 		}
 		emit_op(result_type, id,
-		        join(to_name(stage_in_var_id), ".", to_member_name(get_stage_in_struct_type(), interface_index),
-		             ".interpolate_at_sample(", to_expression(args[1]), ")", component),
-		        should_forward(args[0]) && should_forward(args[1]));
+		        join(to_interpolant_call(args[0], join(".interpolate_at_sample(", to_expression(args[1]), ")")),
+		             component),
+		        should_forward(args[0]) && should_forward(args[1]) && interpolant_indices_forward(args[0]));
+		inherit_interpolant_index_dependencies(id, args[0]);
 		break;
 	}
 
 	case GLSLstd450InterpolateAtOffset:
 	{
-		uint32_t interface_index = get_extended_decoration(args[0], SPIRVCrossDecorationInterfaceMemberIndex);
 		string component;
 		if (has_extended_decoration(args[0], SPIRVCrossDecorationInterpolantComponentExpr))
 		{
@@ -17400,9 +17478,10 @@ void CompilerMSL::emit_glsl_op(uint32_t result_type, uint32_t id, uint32_t eop, 
 		// pixel and the comparison fails. CKPT125 (AppGL): use a clean 0.5 bias for the AppGL
 		// vendored SPIRV-Cross fork — Metal on Apple GPUs handles the boundary case correctly.
 		emit_op(result_type, id,
-		        join(to_name(stage_in_var_id), ".", to_member_name(get_stage_in_struct_type(), interface_index),
-		             ".interpolate_at_offset(", to_expression(args[1]), " + 0.5)", component),
-		        should_forward(args[0]) && should_forward(args[1]));
+		        join(to_interpolant_call(args[0], join(".interpolate_at_offset(", to_expression(args[1]), " + 0.5)")),
+		             component),
+		        should_forward(args[0]) && should_forward(args[1]) && interpolant_indices_forward(args[0]));
+		inherit_interpolant_index_dependencies(id, args[0]);
 		break;
 	}
 
