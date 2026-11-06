@@ -1839,6 +1839,9 @@ protected:
 	VariableID mesh_out_per_vertex = 0;
 	VariableID mesh_out_per_primitive = 0;
 	VariableID stage_out_masked_builtin_type_id = 0;
+	// AppGL: a vertex-like stage's gl_CullDistance[] output, which the stage-out structure carries only as
+	// flattened [[user(cullN)]] members, lives in a local array of the entry point.
+	bool stage_out_cull_distance_in_local = false;
 
 	// Handle HLSL-style 0-based vertex/instance index.
 	enum class TriState

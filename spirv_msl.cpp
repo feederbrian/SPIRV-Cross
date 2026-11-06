@@ -4025,6 +4025,23 @@ void CompilerMSL::add_composite_member_variable_to_interface_block(StorageClass 
 		return mbr_is_indexable ? join("[", idx, "]") : "";
 	};
 
+	// AppGL: Metal has no cull distance attribute, so the stage-out structure holds a gl_CullDistance[] block
+	// member only as the flattened [[user(cullN)]] members below, and the block variable itself is never
+	// declared. The array lives in a local of the entry point, declared before the body: every access names it
+	// (builtin_to_glsl), a called function receives it, and the stage-out copy below reads it.
+	const bool cull_distance_local = storage == StorageClassOutput && is_builtin && builtin == BuiltInCullDistance &&
+	                                 !meta.strip_array && meta.allow_local_declaration && !meta.mesh_copy_out &&
+	                                 !is_mesh_shader() && !is_tesc_shader() && mbr_type.array.size() == 1;
+	const string cull_distance_local_name = CompilerGLSL::builtin_to_glsl(BuiltInCullDistance, StorageClassOutput);
+	if (cull_distance_local && !stage_out_cull_distance_in_local)
+	{
+		const uint32_t cull_distance_count = to_array_size_literal(mbr_type);
+		entry_func.fixup_hooks_in.push_back([this, cull_distance_local_name, cull_distance_count]() {
+			statement("float ", cull_distance_local_name, "[", cull_distance_count, "] = {};");
+		});
+		stage_out_cull_distance_in_local = true;
+	}
+
 	bool flatten_from_ib_var = false;
 	string flatten_from_ib_mbr_name;
 
@@ -4170,7 +4187,9 @@ void CompilerMSL::add_composite_member_variable_to_interface_block(StorageClass 
 		// Unflatten or flatten from [[stage_in]] or [[stage_out]] as appropriate.
 		if (!meta.strip_array && meta.allow_local_declaration)
 		{
-			string var_chain = join(var_chain_qual, ".", to_member_name(var_type, mbr_idx), member_flat_index_expr(i));
+			string var_chain = cull_distance_local ?
+			                       join(cull_distance_local_name, member_flat_index_expr(i)) :
+			                       join(var_chain_qual, ".", to_member_name(var_type, mbr_idx), member_flat_index_expr(i));
 			switch (storage)
 			{
 			case StorageClassInput:
@@ -25660,6 +25679,10 @@ string CompilerMSL::builtin_to_glsl(BuiltIn builtin, StorageClass storage)
 		if (is_tesc_shader())
 			break;
 		if (is_mesh_shader())
+			break;
+		// AppGL: a gl_CullDistance[] output kept in an entry-point local (Metal has no cull distance attribute)
+		// is named by that local, not by a member of the stage-out structure.
+		if (builtin == BuiltInCullDistance && storage != StorageClassInput && stage_out_cull_distance_in_local)
 			break;
 		if (storage != StorageClassInput && current_function && (current_function->self == ir.default_entry_point) &&
 		    !is_stage_output_builtin_masked(builtin))
