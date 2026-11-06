@@ -4133,8 +4133,20 @@ void CompilerMSL::add_composite_member_variable_to_interface_block(StorageClass 
 			set_member_decoration(ib_type.self, ib_mbr_idx, DecorationIndex, i);
 		}
 
+		// [appgl-local] GLSL 4.60 section 4.4.1: a block member that is an
+		// array of scalars or vectors may take the component qualifier, and
+		// each element of the array takes that component within its own
+		// location. Each flattened element keeps the member's component, as
+		// the elements of a qualified array outside a block do, so an output
+		// and the next stage's input pair by location and component. The
+		// qualifier is a compile-time error on a matrix.
 		if (has_member_decoration(var_type.self, mbr_idx, DecorationComponent))
-			SPIRV_CROSS_THROW("DecorationComponent on matrices and arrays is not supported.");
+		{
+			if (is_matrix(mbr_type))
+				SPIRV_CROSS_THROW("DecorationComponent on matrices is not supported.");
+			set_member_decoration(ib_type.self, ib_mbr_idx, DecorationComponent,
+			                      get_member_decoration(var_type.self, mbr_idx, DecorationComponent));
+		}
 
 		if (storage != StorageClassInput || !pull_model_inputs.count(var.self))
 		{
