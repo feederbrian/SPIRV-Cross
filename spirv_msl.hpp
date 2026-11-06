@@ -1757,6 +1757,9 @@ protected:
 	                                            bool &is_packed) override;
 	void fix_up_interpolant_access_chain(const uint32_t *ops, uint32_t length);
 	uint32_t get_interpolant_member_count(const SPIRType &type) const;
+	std::string to_interpolant_call(uint32_t chain_id, const std::string &call);
+	bool interpolant_indices_forward(uint32_t chain_id);
+	void inherit_interpolant_index_dependencies(uint32_t result_id, uint32_t chain_id);
 	bool check_physical_type_cast(std::string &expr, const SPIRType *type, uint32_t physical_type) override;
 
 	bool emit_tessellation_access_chain(const uint32_t *ops, uint32_t length);
@@ -1910,6 +1913,15 @@ protected:
 	std::unordered_set<uint32_t> pull_model_inputs;
 	// The indices of each access chain into a pull-model input, counted from the variable.
 	std::unordered_map<uint32_t, SmallVector<uint32_t>> interpolant_chain_indices;
+	// The indices of such a chain that are not constants: the stage-in members one step of each spans and the
+	// number of steps.
+	struct InterpolantDynamicIndex
+	{
+		uint32_t index_id;
+		uint32_t step;
+		uint32_t count;
+	};
+	std::unordered_map<uint32_t, SmallVector<InterpolantDynamicIndex>> interpolant_dynamic_indices;
 	std::unordered_set<uint32_t> recursive_inputs;
 
 	SmallVector<SPIRVariable *> entry_point_bindings;
