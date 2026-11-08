@@ -14671,6 +14671,25 @@ void CompilerMSL::emit_instruction(const Instruction &instruction)
 		}
 		else
 		{
+			// [appgl-local] A store to a multisample image names its sample in the Sample image
+			// operand (after Grad, ConstOffset, Offset and ConstOffsets in operand order). Metal has
+			// no store to a multisample texture: the runtime keeps such an image in a two-dimensional
+			// array texture with a slice per sample (a slice per layer and sample when arrayed) and
+			// addresses the slice from the sample. So the sample is passed on as the last argument
+			// of the store, as it is for a load (to_function_args); without it every sample of a
+			// texel would be stored to one slice.
+			if (img_type.image.ms)
+			{
+				uint32_t sample = 0;
+				uint32_t ignored = 0;
+				test(ignored, ImageOperandsGradMask);
+				test(ignored, ImageOperandsGradMask);
+				test(ignored, ImageOperandsConstOffsetMask);
+				test(ignored, ImageOperandsOffsetMask);
+				test(ignored, ImageOperandsConstOffsetsMask);
+				test(sample, ImageOperandsSampleMask);
+				args.sample = sample;
+			}
 			expr += join(to_expression(img_id), ".write(",
 			             remap_swizzle(store_type, texel_type.vecsize, to_expression(texel_id)), ", ",
 			             CompilerMSL::to_function_args(args, &forward), ")");
