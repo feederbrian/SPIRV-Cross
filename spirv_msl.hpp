@@ -1374,7 +1374,6 @@ protected:
 	bool appgl_fp64_module_uses_emulation() const;
 	std::string appgl_fp64_msl_type_name(const SPIRType &type) const;
 	std::string appgl_fp64_constant_component(const SPIRConstant &c, uint32_t col, uint32_t row);
-	std::string appgl_fp64_float_literal(float value) const;
 
 	// Returns true for BuiltInSampleMask because gl_SampleMask[] is an array in SPIR-V, but [[sample_mask]] is a scalar in Metal.
 	bool builtin_translates_to_nonarray(BuiltIn builtin) const override;
