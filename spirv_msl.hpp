@@ -503,6 +503,36 @@ public:
 		// can use sub-group operations.
 		bool appgl_single_invocation_subgroups = false;
 
+		// AppGL fork: the runtime keeps a cube or cube-array storage image in a
+		// two-dimensional array texture, one slice per face (per layer-face of a
+		// cube array, the layer times six plus the face). A native image atomic
+		// on such an image takes the array form, the two-dimensional coordinate
+		// and the face or layer-face as the slice. Without it a native atomic on
+		// a cube image needs MSL 4.0 and a GPU with cube texture atomics.
+		bool appgl_cube_image_atomics_as_2d_array = false;
+
+		// AppGL fork: the runtime keeps a multisample storage image in a
+		// companion two-dimensional array texture, and rewrites the loads and
+		// stores of a graphics stage, which name the sample after the coordinate
+		// (and the layer of an arrayed image), to the companion's address. A
+		// native image atomic on a multisample image names its sample the same
+		// way in a graphics stage. A kernel declares the companion itself and has
+		// no such form: the atomic is refused there.
+		bool appgl_multisample_image_atomic_sample = false;
+
+		// AppGL fork: a native image atomic runs only when a texture is bound
+		// to the image (is_null_texture is false); otherwise the atomic returns
+		// 0 and writes nothing, which is what an access through an image unit
+		// without a usable texture does. Metal leaves a texture member function
+		// called on a null texture undefined. The retry loop of a native compare
+		// exchange is bounded: Metal's weak exchange returns false both when the
+		// comparison fails and when the write does not happen, and a texel that
+		// does not exist reads as zero, so the unbounded loop never ends for a
+		// comparator of zero. A loop that uses every retry with the value still
+		// equal to the comparator returns 0, as an invalid access does.
+		bool appgl_native_image_atomic_guard = false;
+		uint32_t appgl_native_image_atomic_tries = 64;
+
 		// AppGL fork addition (phase-3B-metal-tess-TF): when set, a
 		// tessellation evaluation shader is translated as a compute
 		// kernel rather than a `[[patch(...)]] vertex` function.
@@ -1807,6 +1837,10 @@ protected:
 	// [appgl-local] texel-pointer id -> MSL residency predicate for emulated
 	// multisample storage-image atomics; consumed by emit_atomic_func_op.
 	std::unordered_map<uint32_t, std::string> appgl_image_atomic_residency;
+	// [appgl-local] texel-pointer ids of native multisample image atomics whose
+	// pointer expression holds every coordinate argument, the sample included
+	// (appgl_multisample_image_atomic_sample); consumed by emit_atomic_func_op.
+	std::unordered_set<uint32_t> appgl_image_atomic_ms_args;
 	// [appgl-local] storage-buffer variables that some atomic in the entry point's
 	// reachable code updates; a plain 32-bit int/uint load from one of them is
 	// emitted as an atomic read-modify-write of zero. Metal executes a load of an
