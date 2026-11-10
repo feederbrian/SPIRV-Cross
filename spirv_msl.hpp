@@ -1319,6 +1319,10 @@ protected:
 		SPVFuncImplSubgroupScanLogical,
 		// [appgl-local] The arithmetic group operations on emulated doubles.
 		SPVFuncImplSubgroupArithmeticDf64,
+		// [appgl-local] GL_NV_shader_subgroup_partitioned: the partition of the
+		// invocations by value, and the reductions and scans over one subset.
+		SPVFuncImplSubgroupPartitioned,
+		SPVFuncImplSubgroupPartitionedDf64,
 		// [appgl-local] A mesh output array holding the elements one invocation owns.
 		SPVFuncImplMeshOwnerArray,
 	};
@@ -1357,6 +1361,8 @@ protected:
 	bool emit_appgl_subgroup_arithmetic_df64(uint32_t result_type, uint32_t result_id, Op op, const uint32_t *ops,
 	                                         uint32_t op_idx);
 	bool subgroup_float_arithmetic_on_metal_function(const Instruction &i);
+	bool emit_appgl_subgroup_partitioned(uint32_t result_type, uint32_t result_id, Op op, const uint32_t *ops,
+	                                     uint32_t op_idx, SPIRType::BaseType int_type, SPIRType::BaseType uint_type);
 	bool emit_appgl_subgroup_branch_float_arithmetic(uint32_t result_type, uint32_t result_id, Op op,
 	                                                 const uint32_t *ops, uint32_t op_idx);
 	std::string to_texture_op(const Instruction &i, bool sparse, bool *forward,

@@ -81,6 +81,43 @@ static bool msl_subgroup_op_reads_active_set(Op op)
 	case OpSubgroupFirstInvocationKHR:
 	case OpGroupNonUniformBallot:
 	case OpSubgroupBallotKHR:
+	case OpGroupNonUniformPartitionNV:
+		return true;
+	default:
+		return false;
+	}
+}
+
+// [appgl-local] GL_NV_shader_subgroup_partitioned: the group operations that
+// take a ballot naming the subset of invocations to combine.
+static bool msl_group_operation_is_partitioned(GroupOperation operation)
+{
+	return operation == GroupOperationPartitionedReduceNV || operation == GroupOperationPartitionedInclusiveScanNV ||
+	       operation == GroupOperationPartitionedExclusiveScanNV;
+}
+
+// [appgl-local] Whether this is one of the arithmetic or logical group
+// instructions, the ones that carry a group operation.
+static bool msl_subgroup_op_is_arithmetic(Op op)
+{
+	switch (op)
+	{
+	case OpGroupNonUniformIAdd:
+	case OpGroupNonUniformFAdd:
+	case OpGroupNonUniformIMul:
+	case OpGroupNonUniformFMul:
+	case OpGroupNonUniformSMin:
+	case OpGroupNonUniformUMin:
+	case OpGroupNonUniformFMin:
+	case OpGroupNonUniformSMax:
+	case OpGroupNonUniformUMax:
+	case OpGroupNonUniformFMax:
+	case OpGroupNonUniformBitwiseAnd:
+	case OpGroupNonUniformBitwiseOr:
+	case OpGroupNonUniformBitwiseXor:
+	case OpGroupNonUniformLogicalAnd:
+	case OpGroupNonUniformLogicalOr:
+	case OpGroupNonUniformLogicalXor:
 		return true;
 	default:
 		return false;
@@ -9515,6 +9552,338 @@ static const char *const appgl_df64_quad_swap[] = {
 	"",
 };
 
+// [appgl-local] GL_NV_shader_subgroup_partitioned. subgroupPartitionNV(value)
+// returns, to each invocation, the ballot of the invocations whose value
+// equals its own: the ballots of the sub-group are disjoint subsets that
+// cover its executing invocations. The partitioned reductions and scans
+// combine, in invocation order and from the operation's identity, the
+// values of the invocations a ballot names: every one for a reduction
+// (mode 0), those up to and including the caller for an inclusive scan
+// (mode 1), those before the caller for an exclusive scan (mode 2).
+//
+// Metal has no function for either. The helpers walk the lanes of the vote
+// mask in order as the scans of appgl_subgroup_scan_lanes do, reading each
+// lane's value with the shuffle that takes one lane index for the whole
+// group, so every invocation runs the same number of iterations. A lane
+// that does not execute is never read and never named in a partition, and
+// a ballot bit of such a lane adds nothing. 'set' is the ballot of the
+// invocations the operation can see: every bit, or inside a branch that
+// analyze_subgroup_branch_masks() chose the invocations of its side, so
+// that the result is the same whether or not Metal's compiler turns the
+// branch into straight-line code. A partition compares numerically: the
+// two zeros are one value, and a value that equals no value, itself
+// included, leaves its invocation in a subset of its own. Booleans are
+// passed as 0 and 1 in a ushort; the logical and starts from 1 so that
+// every result converts back to a boolean.
+//
+// Every lane read runs on every invocation, and its result is used without
+// a branch: the partition turns the comparison into a 0 or 1 bit that is
+// shifted into place, and the fold computes each combination and keeps it
+// or not with a select. A lane read whose result was used under control
+// flow that only some invocations took was measured reading the wrong lane
+// on one Apple GPU; this form avoids it.
+static const char *const appgl_subgroup_partitioned[] = {
+	"template<typename T>",
+	"struct spvSubgroupPartitionedSumOp",
+	"{",
+	"    static T identity() { return T(0); }",
+	"    static T combine(T a, T b) { return a + b; }",
+	"};",
+	"",
+	"template<typename T>",
+	"struct spvSubgroupPartitionedProductOp",
+	"{",
+	"    static T identity() { return T(1); }",
+	"    static T combine(T a, T b) { return a * b; }",
+	"};",
+	"",
+	"template<typename T>",
+	"struct spvSubgroupPartitionedMinOp",
+	"{",
+	"    static T identity() { return numeric_limits<T>::has_infinity ? numeric_limits<T>::infinity() : numeric_limits<T>::max(); }",
+	"    static T combine(T a, T b) { return min(a, b); }",
+	"};",
+	"",
+	"template<typename T>",
+	"struct spvSubgroupPartitionedMaxOp",
+	"{",
+	"    static T identity() { return numeric_limits<T>::has_infinity ? -numeric_limits<T>::infinity() : numeric_limits<T>::lowest(); }",
+	"    static T combine(T a, T b) { return max(a, b); }",
+	"};",
+	"",
+	"template<typename T>",
+	"struct spvSubgroupPartitionedAndOp",
+	"{",
+	"    static T identity() { return ~T(0); }",
+	"    static T combine(T a, T b) { return a & b; }",
+	"};",
+	"",
+	"template<typename T>",
+	"struct spvSubgroupPartitionedOrOp",
+	"{",
+	"    static T identity() { return T(0); }",
+	"    static T combine(T a, T b) { return a | b; }",
+	"};",
+	"",
+	"template<typename T>",
+	"struct spvSubgroupPartitionedXorOp",
+	"{",
+	"    static T identity() { return T(0); }",
+	"    static T combine(T a, T b) { return a ^ b; }",
+	"};",
+	"",
+	"template<typename T>",
+	"struct spvSubgroupPartitionedLogicalAndOp",
+	"{",
+	"    static T identity() { return T(1); }",
+	"    static T combine(T a, T b) { return a & b; }",
+	"};",
+	"",
+	"template<typename T>",
+	"inline bool spvSubgroupSameValue(T a, T b)",
+	"{",
+	"    return a == b;",
+	"}",
+	"",
+	"template<typename T, uint N>",
+	"inline bool spvSubgroupSameValue(vec<T, N> a, vec<T, N> b)",
+	"{",
+	"    return all(a == b);",
+	"}",
+	"",
+	"template<typename T>",
+	"inline uint4 spvSubgroupPartition(T value, uint4 set)",
+	"{",
+	"    uint2 active = as_type<uint2>((simd_vote::vote_t)simd_active_threads_mask());",
+	"    uint count = simd_sum(1u);",
+	"    uint rank = simd_prefix_exclusive_sum(1u);",
+	"    ushort first = ushort(active.x != 0u ? ctz(active.x) : 32u + ctz(active.y));",
+	"    uint2 same = uint2(0u);",
+	"    uint seen = 0u;",
+	"    for (uint lane = 0u; lane < 64u && seen < count; lane++)",
+	"    {",
+	"        bool on = extract_bits(lane < 32u ? active.x : active.y, lane % 32u, 1u) != 0u;",
+	"        T other = simd_shuffle(value, on ? ushort(lane) : first);",
+	"        uint in_set = extract_bits(lane < 32u ? set.x : set.y, lane % 32u, 1u);",
+	"        uint equal = spvSubgroupSameValue(other, value) ? 1u : 0u;",
+	"        uint hit = (on ? 1u : 0u) & ((seen == rank ? 1u : 0u) | (in_set & equal));",
+	"        same.x |= lane < 32u ? hit << lane : 0u;",
+	"        same.y |= lane < 32u ? 0u : hit << (lane - 32u);",
+	"        seen += on ? 1u : 0u;",
+	"    }",
+	"    return uint4(same, 0u, 0u);",
+	"}",
+	"",
+	"template<typename Op, typename T>",
+	"inline T spvSubgroupPartitioned(T value, uint4 ballot, uint4 set, uint mode)",
+	"{",
+	"    uint2 active = as_type<uint2>((simd_vote::vote_t)simd_active_threads_mask());",
+	"    uint count = simd_sum(1u);",
+	"    uint rank = simd_prefix_exclusive_sum(1u);",
+	"    uint limit = mode == 0u ? count : (mode == 1u ? rank + 1u : rank);",
+	"    ushort first = ushort(active.x != 0u ? ctz(active.x) : 32u + ctz(active.y));",
+	"    uint2 members = ballot.xy & set.xy;",
+	"    T result = Op::identity();",
+	"    uint seen = 0u;",
+	"    for (uint lane = 0u; lane < 64u && seen < count; lane++)",
+	"    {",
+	"        bool on = extract_bits(lane < 32u ? active.x : active.y, lane % 32u, 1u) != 0u;",
+	"        T other = simd_shuffle(value, on ? ushort(lane) : first);",
+	"        bool member = extract_bits(lane < 32u ? members.x : members.y, lane % 32u, 1u) != 0u;",
+	"        T combined = Op::combine(result, other);",
+	"        result = (on && member && seen < limit) ? combined : result;",
+	"        seen += on ? 1u : 0u;",
+	"    }",
+	"    return result;",
+	"}",
+	"",
+	"template<typename T>",
+	"inline T spvSubgroupPartitionedSum(T value, uint4 ballot, uint4 set, uint mode)",
+	"{",
+	"    return spvSubgroupPartitioned<spvSubgroupPartitionedSumOp<T>>(value, ballot, set, mode);",
+	"}",
+	"",
+	"template<typename T>",
+	"inline T spvSubgroupPartitionedProduct(T value, uint4 ballot, uint4 set, uint mode)",
+	"{",
+	"    return spvSubgroupPartitioned<spvSubgroupPartitionedProductOp<T>>(value, ballot, set, mode);",
+	"}",
+	"",
+	"template<typename T>",
+	"inline T spvSubgroupPartitionedMin(T value, uint4 ballot, uint4 set, uint mode)",
+	"{",
+	"    return spvSubgroupPartitioned<spvSubgroupPartitionedMinOp<T>>(value, ballot, set, mode);",
+	"}",
+	"",
+	"template<typename T>",
+	"inline T spvSubgroupPartitionedMax(T value, uint4 ballot, uint4 set, uint mode)",
+	"{",
+	"    return spvSubgroupPartitioned<spvSubgroupPartitionedMaxOp<T>>(value, ballot, set, mode);",
+	"}",
+	"",
+	"template<typename T>",
+	"inline T spvSubgroupPartitionedAnd(T value, uint4 ballot, uint4 set, uint mode)",
+	"{",
+	"    return spvSubgroupPartitioned<spvSubgroupPartitionedAndOp<T>>(value, ballot, set, mode);",
+	"}",
+	"",
+	"template<typename T>",
+	"inline T spvSubgroupPartitionedOr(T value, uint4 ballot, uint4 set, uint mode)",
+	"{",
+	"    return spvSubgroupPartitioned<spvSubgroupPartitionedOrOp<T>>(value, ballot, set, mode);",
+	"}",
+	"",
+	"template<typename T>",
+	"inline T spvSubgroupPartitionedXor(T value, uint4 ballot, uint4 set, uint mode)",
+	"{",
+	"    return spvSubgroupPartitioned<spvSubgroupPartitionedXorOp<T>>(value, ballot, set, mode);",
+	"}",
+	"",
+	"template<typename T>",
+	"inline T spvSubgroupPartitionedLogicalAnd(T value, uint4 ballot, uint4 set, uint mode)",
+	"{",
+	"    return spvSubgroupPartitioned<spvSubgroupPartitionedLogicalAndOp<T>>(value, ballot, set, mode);",
+	"}",
+	"",
+};
+
+// [appgl-local] The same for emulated doubles, whose two words move in one
+// shuffle per component; equality is the emulated comparison, and the
+// operations are those of appgl_subgroup_arithmetic_df64. The emulated
+// comparison and arithmetic return early on some values, so for doubles
+// only the helper's own use of a lane read is free of branches; whether
+// the rest reads the right lane has not been measured.
+static const char *const appgl_subgroup_partitioned_df64[] = {
+	"inline appgl_df64 spvSubgroupDf64Lane(appgl_df64 value, ushort lane)",
+	"{",
+	"    return appgl_df64(simd_shuffle(value.words, lane));",
+	"}",
+	"",
+	"inline appgl_df64x2 spvSubgroupDf64Lane(appgl_df64x2 value, ushort lane)",
+	"{",
+	"    return appgl_df64x2(spvSubgroupDf64Lane(value.x, lane), spvSubgroupDf64Lane(value.y, lane));",
+	"}",
+	"",
+	"inline appgl_df64x3 spvSubgroupDf64Lane(appgl_df64x3 value, ushort lane)",
+	"{",
+	"    return appgl_df64x3(spvSubgroupDf64Lane(value.x, lane), spvSubgroupDf64Lane(value.y, lane), spvSubgroupDf64Lane(value.z, lane));",
+	"}",
+	"",
+	"inline appgl_df64x4 spvSubgroupDf64Lane(appgl_df64x4 value, ushort lane)",
+	"{",
+	"    return appgl_df64x4(spvSubgroupDf64Lane(value.x, lane), spvSubgroupDf64Lane(value.y, lane), spvSubgroupDf64Lane(value.z, lane), spvSubgroupDf64Lane(value.w, lane));",
+	"}",
+	"",
+	"inline bool spvSubgroupDf64Same(appgl_df64 a, appgl_df64 b)",
+	"{",
+	"    return appgl_df64_eq(a, b);",
+	"}",
+	"",
+	"inline bool spvSubgroupDf64Same(appgl_df64x2 a, appgl_df64x2 b)",
+	"{",
+	"    return all(appgl_df64_eq(a, b));",
+	"}",
+	"",
+	"inline bool spvSubgroupDf64Same(appgl_df64x3 a, appgl_df64x3 b)",
+	"{",
+	"    return all(appgl_df64_eq(a, b));",
+	"}",
+	"",
+	"inline bool spvSubgroupDf64Same(appgl_df64x4 a, appgl_df64x4 b)",
+	"{",
+	"    return all(appgl_df64_eq(a, b));",
+	"}",
+	"",
+	"template<typename V>",
+	"inline uint4 spvSubgroupDf64Partition(V value, uint4 set)",
+	"{",
+	"    uint2 active = as_type<uint2>((simd_vote::vote_t)simd_active_threads_mask());",
+	"    uint count = simd_sum(1u);",
+	"    uint rank = simd_prefix_exclusive_sum(1u);",
+	"    ushort first = ushort(active.x != 0u ? ctz(active.x) : 32u + ctz(active.y));",
+	"    uint2 same = uint2(0u);",
+	"    uint seen = 0u;",
+	"    for (uint lane = 0u; lane < 64u && seen < count; lane++)",
+	"    {",
+	"        bool on = extract_bits(lane < 32u ? active.x : active.y, lane % 32u, 1u) != 0u;",
+	"        V other = spvSubgroupDf64Lane(value, on ? ushort(lane) : first);",
+	"        uint in_set = extract_bits(lane < 32u ? set.x : set.y, lane % 32u, 1u);",
+	"        uint equal = spvSubgroupDf64Same(other, value) ? 1u : 0u;",
+	"        uint hit = (on ? 1u : 0u) & ((seen == rank ? 1u : 0u) | (in_set & equal));",
+	"        same.x |= lane < 32u ? hit << lane : 0u;",
+	"        same.y |= lane < 32u ? 0u : hit << (lane - 32u);",
+	"        seen += on ? 1u : 0u;",
+	"    }",
+	"    return uint4(same, 0u, 0u);",
+	"}",
+	"",
+	"template<typename Op>",
+	"inline appgl_df64 spvSubgroupDf64Partitioned(appgl_df64 value, uint4 ballot, uint4 set, uint mode)",
+	"{",
+	"    uint2 active = as_type<uint2>((simd_vote::vote_t)simd_active_threads_mask());",
+	"    uint count = simd_sum(1u);",
+	"    uint rank = simd_prefix_exclusive_sum(1u);",
+	"    uint limit = mode == 0u ? count : (mode == 1u ? rank + 1u : rank);",
+	"    ushort first = ushort(active.x != 0u ? ctz(active.x) : 32u + ctz(active.y));",
+	"    uint2 members = ballot.xy & set.xy;",
+	"    appgl_df64 result = Op::identity();",
+	"    uint seen = 0u;",
+	"    for (uint lane = 0u; lane < 64u && seen < count; lane++)",
+	"    {",
+	"        bool on = extract_bits(lane < 32u ? active.x : active.y, lane % 32u, 1u) != 0u;",
+	"        appgl_df64 other = spvSubgroupDf64Lane(value, on ? ushort(lane) : first);",
+	"        bool member = extract_bits(lane < 32u ? members.x : members.y, lane % 32u, 1u) != 0u;",
+	"        appgl_df64 combined = Op::combine(result, other);",
+	"        result = (on && member && seen < limit) ? combined : result;",
+	"        seen += on ? 1u : 0u;",
+	"    }",
+	"    return result;",
+	"}",
+	"",
+	"template<typename Op>",
+	"inline appgl_df64x2 spvSubgroupDf64Partitioned(appgl_df64x2 value, uint4 ballot, uint4 set, uint mode)",
+	"{",
+	"    return appgl_df64x2(spvSubgroupDf64Partitioned<Op>(value.x, ballot, set, mode), spvSubgroupDf64Partitioned<Op>(value.y, ballot, set, mode));",
+	"}",
+	"",
+	"template<typename Op>",
+	"inline appgl_df64x3 spvSubgroupDf64Partitioned(appgl_df64x3 value, uint4 ballot, uint4 set, uint mode)",
+	"{",
+	"    return appgl_df64x3(spvSubgroupDf64Partitioned<Op>(value.x, ballot, set, mode), spvSubgroupDf64Partitioned<Op>(value.y, ballot, set, mode), spvSubgroupDf64Partitioned<Op>(value.z, ballot, set, mode));",
+	"}",
+	"",
+	"template<typename Op>",
+	"inline appgl_df64x4 spvSubgroupDf64Partitioned(appgl_df64x4 value, uint4 ballot, uint4 set, uint mode)",
+	"{",
+	"    return appgl_df64x4(spvSubgroupDf64Partitioned<Op>(value.x, ballot, set, mode), spvSubgroupDf64Partitioned<Op>(value.y, ballot, set, mode), spvSubgroupDf64Partitioned<Op>(value.z, ballot, set, mode), spvSubgroupDf64Partitioned<Op>(value.w, ballot, set, mode));",
+	"}",
+	"",
+	"template<typename V>",
+	"inline V spvSubgroupDf64PartitionedSum(V value, uint4 ballot, uint4 set, uint mode)",
+	"{",
+	"    return spvSubgroupDf64Partitioned<spvSubgroupDf64SumOp>(value, ballot, set, mode);",
+	"}",
+	"",
+	"template<typename V>",
+	"inline V spvSubgroupDf64PartitionedProduct(V value, uint4 ballot, uint4 set, uint mode)",
+	"{",
+	"    return spvSubgroupDf64Partitioned<spvSubgroupDf64ProductOp>(value, ballot, set, mode);",
+	"}",
+	"",
+	"template<typename V>",
+	"inline V spvSubgroupDf64PartitionedMin(V value, uint4 ballot, uint4 set, uint mode)",
+	"{",
+	"    return spvSubgroupDf64Partitioned<spvSubgroupDf64MinOp>(value, ballot, set, mode);",
+	"}",
+	"",
+	"template<typename V>",
+	"inline V spvSubgroupDf64PartitionedMax(V value, uint4 ballot, uint4 set, uint mode)",
+	"{",
+	"    return spvSubgroupDf64Partitioned<spvSubgroupDf64MaxOp>(value, ballot, set, mode);",
+	"}",
+	"",
+};
+
 // [appgl-local] Sub-group scans Metal has no SIMD-group function for. GLSL
 // defines inclusive and exclusive scans of min, max, and, or and xor; Metal
 // provides only the sum and product scans. An invocation's scan combines,
@@ -11436,6 +11805,17 @@ void CompilerMSL::emit_custom_functions()
 		// [appgl-local] See appgl_subgroup_arithmetic_df64.
 		case SPVFuncImplSubgroupArithmeticDf64:
 			for (auto *line : appgl_subgroup_arithmetic_df64)
+				statement(line);
+			break;
+
+		// [appgl-local] See appgl_subgroup_partitioned.
+		case SPVFuncImplSubgroupPartitioned:
+			for (auto *line : appgl_subgroup_partitioned)
+				statement(line);
+			break;
+
+		case SPVFuncImplSubgroupPartitionedDf64:
+			for (auto *line : appgl_subgroup_partitioned_df64)
 				statement(line);
 			break;
 
@@ -24336,7 +24716,10 @@ void CompilerMSL::analyze_subgroup_branch_masks()
 		{
 			auto op = static_cast<Op>(op_instr.op);
 			bool reduces_float = subgroup_float_arithmetic_on_metal_function(op_instr);
-			if (!msl_subgroup_op_reads_active_set(op) && !reduces_float)
+			// A partitioned reduction or scan combines only invocations that execute it.
+			bool partitioned = msl_subgroup_op_is_arithmetic(op) && op_instr.length >= 6 &&
+			                   msl_group_operation_is_partitioned(static_cast<GroupOperation>(stream(op_instr)[3]));
+			if (!msl_subgroup_op_reads_active_set(op) && !reduces_float && !partitioned)
 				continue;
 			found = true;
 			elect = elect || op == OpGroupNonUniformElect;
@@ -24454,6 +24837,8 @@ void CompilerMSL::emit_subgroup_op(const Instruction &i)
 		case OpSubgroupAllEqualKHR:
 		case OpGroupNonUniformQuadAllKHR:
 		case OpGroupNonUniformQuadAnyKHR:
+		// The partition of the sub-group takes its value alone.
+		case OpGroupNonUniformPartitionNV:
 			break;
 		default:
 			if (static_cast<Scope>(evaluate_constant_u32(ops[op_idx++])) != ScopeSubgroup)
@@ -24580,6 +24965,12 @@ void CompilerMSL::emit_subgroup_op(const Instruction &i)
 			break;
 		}
 
+		// GL_NV_shader_subgroup_partitioned: the only executing invocation is a
+		// subset of its own, whatever its value.
+		case OpGroupNonUniformPartitionNV:
+			emit_op(result_type, id, "uint4(1u, 0u, 0u, 0u)", true);
+			break;
+
 		case OpGroupNonUniformInverseBallot:
 			ballot_func("spvSubgroupBallotBitExtract", ops[op_idx], "0u");
 			break;
@@ -24628,10 +25019,13 @@ void CompilerMSL::emit_subgroup_op(const Instruction &i)
 		case OpGroupNonUniformLogicalXor:
 		{
 			auto operation = static_cast<GroupOperation>(ops[op_idx++]);
+			// A partitioned operation names its subset in a ballot after the value;
+			// the subset of the only executing invocation is that invocation.
 			if (operation == GroupOperationReduce || operation == GroupOperationInclusiveScan ||
-			    operation == GroupOperationClusteredReduce)
+			    operation == GroupOperationClusteredReduce || operation == GroupOperationPartitionedReduceNV ||
+			    operation == GroupOperationPartitionedInclusiveScanNV)
 				own_value(ops[op_idx]);
-			else if (operation == GroupOperationExclusiveScan)
+			else if (operation == GroupOperationExclusiveScan || operation == GroupOperationPartitionedExclusiveScanNV)
 				emit_op(result_type, id, identity_of(op), true);
 			else
 				SPIRV_CROSS_THROW("Invalid group operation.");
@@ -24736,6 +25130,8 @@ void CompilerMSL::emit_subgroup_op(const Instruction &i)
 	// These instructions are always quad-scoped and thus do not have a scope operand.
 	case OpGroupNonUniformQuadAllKHR:
 	case OpGroupNonUniformQuadAnyKHR:
+	// The partition of the sub-group takes its value alone.
+	case OpGroupNonUniformPartitionNV:
 		scope = ScopeSubgroup;
 		break;
 	default:
@@ -24744,6 +25140,13 @@ void CompilerMSL::emit_subgroup_op(const Instruction &i)
 	}
 	if (scope != ScopeSubgroup)
 		SPIRV_CROSS_THROW("Only subgroup scope is supported.");
+
+	// [appgl-local] GL_NV_shader_subgroup_partitioned (emit_appgl_subgroup_partitioned).
+	if (emit_appgl_subgroup_partitioned(result_type, id, op, ops, op_idx, int_type, uint_type))
+	{
+		register_control_dependent_expression(id);
+		return;
+	}
 
 	// [appgl-local] Scans without a Metal function (emit_appgl_subgroup_scan).
 	if (emit_appgl_subgroup_scan(result_type, id, op, ops, op_idx, int_type, uint_type))
@@ -25200,6 +25603,149 @@ bool CompilerMSL::emit_appgl_subgroup_scan(uint32_t result_type, uint32_t result
 		emit_unary_func_op_cast(result_type, result_id, ops[op_idx + 1], helper.c_str(), cast_type, cast_type);
 	else
 		emit_unary_func_op(result_type, result_id, ops[op_idx + 1], helper.c_str());
+	return true;
+}
+
+// [appgl-local] GL_NV_shader_subgroup_partitioned on SIMD-group lanes: the
+// partition and the partitioned reductions and scans become calls of the
+// helpers of appgl_subgroup_partitioned (appgl_subgroup_partitioned_df64 for
+// emulated doubles). The last argument but one of every call is the ballot
+// of the invocations the operation can see: the set of the innermost branch
+// analyze_subgroup_branch_masks() chose, or every bit outside one. Returns
+// false, having emitted nothing, for every other instruction and group
+// operation, which keep their lowering in emit_subgroup_op.
+bool CompilerMSL::emit_appgl_subgroup_partitioned(uint32_t result_type, uint32_t result_id, Op op,
+                                                  const uint32_t *ops, uint32_t op_idx,
+                                                  SPIRType::BaseType int_type, SPIRType::BaseType uint_type)
+{
+	const bool partition = op == OpGroupNonUniformPartitionNV;
+	uint32_t mode = 0;
+	if (!partition)
+	{
+		if (!msl_subgroup_op_is_arithmetic(op))
+			return false;
+		auto operation = static_cast<GroupOperation>(ops[op_idx]);
+		if (operation == GroupOperationPartitionedReduceNV)
+			mode = 0;
+		else if (operation == GroupOperationPartitionedInclusiveScanNV)
+			mode = 1;
+		else if (operation == GroupOperationPartitionedExclusiveScanNV)
+			mode = 2;
+		else
+			return false;
+	}
+	if (!msl_options.is_macos() || msl_options.use_quadgroup_operation())
+		SPIRV_CROSS_THROW("Partitioned sub-group operations need the SIMD-group functions of macOS.");
+
+	const uint32_t value = ops[partition ? op_idx : op_idx + 1];
+	auto &value_type = expression_type(value);
+	const bool df64 = appgl_fp64_emulation_enabled_for_type(value_type);
+	if (value_type.columns != 1 || (!df64 && value_type.width > 32))
+		SPIRV_CROSS_THROW("Partitioned sub-group operations take scalars and vectors of at most 32 bits.");
+
+	// The value in the type the helper works in: a boolean as 0 and 1 in a
+	// ushort, the operand of a signed or unsigned minimum or maximum in that
+	// signedness, anything else as it is.
+	SPIRType helper_type = value_type;
+	if (value_type.basetype == SPIRType::Boolean)
+	{
+		helper_type.basetype = SPIRType::UShort;
+		helper_type.width = 16;
+	}
+	else if (op == OpGroupNonUniformSMin || op == OpGroupNonUniformSMax)
+		helper_type.basetype = int_type;
+	else if (op == OpGroupNonUniformUMin || op == OpGroupNonUniformUMax)
+		helper_type.basetype = uint_type;
+	string value_expr;
+	if (helper_type.basetype == value_type.basetype)
+		value_expr = to_unpacked_expression(value);
+	else if (value_type.basetype == SPIRType::Boolean)
+		value_expr = join(type_to_glsl(helper_type), "(", to_unpacked_expression(value), ")");
+	else
+		value_expr = bitcast_glsl(helper_type, value);
+
+	string set = subgroup_branch_masks.empty() ? string("uint4(0xFFFFFFFFu)") : subgroup_branch_masks.back();
+
+	add_spv_func_and_recompile(df64 ? SPVFuncImplSubgroupPartitionedDf64 : SPVFuncImplSubgroupPartitioned);
+	if (df64)
+		add_spv_func_and_recompile(SPVFuncImplSubgroupArithmeticDf64);
+
+	string expr;
+	if (partition)
+	{
+		expr = join(df64 ? "spvSubgroupDf64Partition(" : "spvSubgroupPartition(", value_expr, ", ", set, ")");
+		if (get<SPIRType>(result_type).basetype != SPIRType::UInt)
+		{
+			SPIRType ballot_type = get<SPIRType>(result_type);
+			ballot_type.basetype = SPIRType::UInt;
+			expr = join(bitcast_glsl_op(get<SPIRType>(result_type), ballot_type), "(", expr, ")");
+		}
+	}
+	else
+	{
+		const char *name = nullptr;
+		switch (op)
+		{
+		case OpGroupNonUniformIAdd:
+		case OpGroupNonUniformFAdd:
+			name = "Sum";
+			break;
+		case OpGroupNonUniformIMul:
+		case OpGroupNonUniformFMul:
+			name = "Product";
+			break;
+		case OpGroupNonUniformSMin:
+		case OpGroupNonUniformUMin:
+		case OpGroupNonUniformFMin:
+			name = "Min";
+			break;
+		case OpGroupNonUniformSMax:
+		case OpGroupNonUniformUMax:
+		case OpGroupNonUniformFMax:
+			name = "Max";
+			break;
+		case OpGroupNonUniformBitwiseAnd:
+			name = "And";
+			break;
+		case OpGroupNonUniformBitwiseOr:
+		case OpGroupNonUniformLogicalOr:
+			name = "Or";
+			break;
+		case OpGroupNonUniformBitwiseXor:
+		case OpGroupNonUniformLogicalXor:
+			name = "Xor";
+			break;
+		case OpGroupNonUniformLogicalAnd:
+			name = "LogicalAnd";
+			break;
+		default:
+			return false;
+		}
+		const bool floating = value_type.basetype == SPIRType::Float || value_type.basetype == SPIRType::Half;
+		const bool arithmetic_name = name[0] == 'S' || name[0] == 'P' || name[0] == 'M';
+		if (df64 ? !arithmetic_name : ((floating && !arithmetic_name) || value_type.basetype == SPIRType::Double))
+			SPIRV_CROSS_THROW("No partitioned sub-group operation of this kind on this type.");
+
+		const uint32_t ballot = ops[op_idx + 2];
+		string ballot_expr = expression_type(ballot).basetype == SPIRType::UInt ?
+		                         to_unpacked_expression(ballot) :
+		                         bitcast_expression(SPIRType::UInt, ballot);
+		expr = join(df64 ? "spvSubgroupDf64Partitioned" : "spvSubgroupPartitioned", name, "(", value_expr, ", ",
+		            ballot_expr, ", ", set, ", ", mode, "u)");
+		auto &out_type = get<SPIRType>(result_type);
+		if (out_type.basetype == SPIRType::Boolean)
+			expr = join(type_to_glsl(out_type), "(", expr, ")");
+		else if (out_type.basetype != helper_type.basetype)
+		{
+			SPIRType returned_type = out_type;
+			returned_type.basetype = helper_type.basetype;
+			expr = join(bitcast_glsl_op(out_type, returned_type), "(", expr, ")");
+		}
+	}
+
+	// A value of its own at the instruction: the helper walks the lanes and
+	// its answer belongs to the invocations that execute here.
+	emit_op(result_type, result_id, expr, false);
 	return true;
 }
 

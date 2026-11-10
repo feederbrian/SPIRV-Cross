@@ -177,6 +177,8 @@ bool Compiler::block_is_control_dependent(const SPIRBlock &block)
 		case OpGroupNonUniformQuadBroadcast:
 		case OpGroupNonUniformQuadSwap:
 		case OpGroupNonUniformRotateKHR:
+		// [appgl-local] GL_NV_shader_subgroup_partitioned.
+		case OpGroupNonUniformPartitionNV:
 
 		// Control barriers
 		case OpControlBarrier:
