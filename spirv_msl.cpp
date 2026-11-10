@@ -14620,17 +14620,41 @@ void CompilerMSL::emit_instruction(const Instruction &instruction)
 			uint32_t result_type = ops[0];
 			uint32_t id = ops[1];
 
+			string coord = bitcast_expression(SPIRType::UInt, ops[3]);
+			auto &appgl_img_type = expression_type(ops[2]);
+			// [appgl-local] A texel buffer kept in a two-dimensional texture is addressed
+			// through spvTexelBufferCoord, as its reads and writes are (emit_atomic_func_op).
+			if (appgl_img_type.basetype == SPIRType::Image && appgl_img_type.image.dim == DimBuffer &&
+			    !msl_options.texture_buffer_native && msl_options.texel_buffer_texture_width > 0)
+				add_spv_func_and_recompile(SPVFuncImplTexelBufferCoords);
+			// [appgl-local] appgl_multisample_image_atomic_sample: a texel of a multisample
+			// image is named by its coordinate and its sample (the Sample operand). A graphics
+			// stage passes the sample after the coordinate and the layer, as its loads and
+			// stores do; a kernel has no such form.
+			if (msl_options.appgl_multisample_image_atomic_sample &&
+			    appgl_img_type.basetype == SPIRType::Image && appgl_img_type.image.ms &&
+			    appgl_img_type.image.dim == Dim2D && instruction.length >= 5 && ops[4] != 0)
+			{
+				if (get_execution_model() == ExecutionModelGLCompute)
+					SPIRV_CROSS_THROW("AppGL: a native atomic on a multisample image of a kernel has no form.");
+				string sample_expr = "uint(" + to_unpacked_expression(ops[4]) + ")";
+				if (appgl_img_type.image.arrayed)
+					coord = join(coord, ".xy, ", coord, ".z, ", sample_expr);
+				else
+					coord = join(coord, ", ", sample_expr);
+				appgl_image_atomic_ms_args.insert(id);
+			}
+
 			// Virtual expression. Split this up in the actual image atomic.
 			// In GLSL and HLSL we are able to resolve the dereference inline, but MSL has
 			// image.op(coord, ...) syntax.
-			auto &e =
-				set<SPIRExpression>(id, join(to_expression(ops[2]), "@",
-				                             bitcast_expression(SPIRType::UInt, ops[3])),
-				                    result_type, true);
+			auto &e = set<SPIRExpression>(id, join(to_expression(ops[2]), "@", coord), result_type, true);
 
 			// When using the pointer, we need to know which variable it is actually loaded from.
 			e.loaded_from = var ? var->self : ID(0);
 			inherit_expression_dependencies(id, ops[3]);
+			if (appgl_image_atomic_ms_args.count(id))
+				inherit_expression_dependencies(id, ops[4]);
 		}
 		break;
 	}
@@ -16891,8 +16915,15 @@ void CompilerMSL::emit_atomic_func_op(uint32_t result_type, uint32_t result_id, 
 	// [appgl-local] residency guard recorded by the OpImageTexelPointer lowering for
 	// emulated multisample storage-image atomics; the pointer operand IS that id.
 	const auto appgl_res_it = appgl_image_atomic_residency.find(obj);
-	const bool appgl_guard = !use_native_image_atomic && appgl_res_it != appgl_image_atomic_residency.end();
-	const string appgl_pred = appgl_guard ? appgl_res_it->second : string();
+	bool appgl_guard = !use_native_image_atomic && appgl_res_it != appgl_image_atomic_residency.end();
+	string appgl_pred = appgl_guard ? appgl_res_it->second : string();
+	// [appgl-local] appgl_native_image_atomic_guard: a native image atomic takes the
+	// same guard forms with the predicate that a texture is bound (set below, where
+	// the image expression is known).
+	// A native texel buffer type has no null query and keeps the plain form.
+	const bool appgl_native_guard = use_native_image_atomic && msl_options.appgl_native_image_atomic_guard &&
+	                                ptr_type.storage == StorageClassImage &&
+	                                !(res_type->image.dim == DimBuffer && msl_options.texture_buffer_native);
 
 	bool check_discard = opcode != OpAtomicLoad && needs_frag_discard_checks() &&
 	                     ptr_type.storage != StorageClassWorkgroup;
@@ -16967,8 +16998,17 @@ void CompilerMSL::emit_atomic_func_op(uint32_t result_type, uint32_t result_id, 
 				image_expr = join("spvTextureCast<", type_to_glsl(img_type, obj), ">(", image_expr, ")");
 			}
 
+			if (appgl_native_guard)
+			{
+				appgl_guard = true;
+				appgl_pred = join("!is_null_texture(", obj_expression.substr(0, split_index), ")");
+			}
 			exp += join(image_expr, ".", op, "(");
-			if (ptr_type.storage == StorageClassImage && (res_type->image.arrayed || res_type->image.dim == DimCube))
+			// [appgl-local] A multisample image's arguments, its sample included, are
+			// complete in the pointer expression (case OpImageTexelPointer).
+			if (ptr_type.storage == StorageClassImage && appgl_image_atomic_ms_args.count(obj))
+				exp += coord;
+			else if (ptr_type.storage == StorageClassImage && (res_type->image.arrayed || res_type->image.dim == DimCube))
 			{
 				switch (res_type->image.dim)
 				{
@@ -16982,6 +17022,13 @@ void CompilerMSL::emit_atomic_func_op(uint32_t result_type, uint32_t result_id, 
 					exp += join(coord, ".xy, ", coord, ".z");
 					break;
 				case DimCube:
+					// [appgl-local] A cube image kept in a two-dimensional array texture: the
+					// face, or the layer-face of a cube array, is the slice.
+					if (msl_options.appgl_cube_image_atomics_as_2d_array)
+					{
+						exp += join(coord, ".xy, ", coord, ".z");
+						break;
+					}
 					if (!msl_options.supports_msl_version(4, 0))
 						SPIRV_CROSS_THROW("Cannot do atomics on Cube textures before 4.0.");
 
@@ -16996,6 +17043,11 @@ void CompilerMSL::emit_atomic_func_op(uint32_t result_type, uint32_t result_id, 
 			}
 			else if (ptr_type.storage == StorageClassImage && res_type->image.dim == Dim1D && msl_options.texture_1D_as_2D)
 				exp += join("uint2(", coord, ", 0)");
+			// [appgl-local] A texel buffer kept in a two-dimensional texture takes the
+			// two-dimensional coordinate of its texel.
+			else if (ptr_type.storage == StorageClassImage && res_type->image.dim == DimBuffer &&
+			         !msl_options.texture_buffer_native && msl_options.texel_buffer_texture_width > 0)
+				exp += join("spvTexelBufferCoord(", coord, ")");
 			else
 				exp += coord;
 		}
@@ -17077,6 +17129,11 @@ void CompilerMSL::emit_atomic_func_op(uint32_t result_type, uint32_t result_id, 
 			statement("if (", appgl_pred, ")");
 			begin_scope();
 		}
+		// [appgl-local] The retry counter of a guarded native compare exchange.
+		const bool appgl_bounded = appgl_native_guard && appgl_guard && vec4_temporary_id != 0;
+		const string appgl_try = appgl_bounded ? join("spvAtomicTry", result_id) : string();
+		if (appgl_bounded)
+			statement("uint ", appgl_try, " = 0u;");
 		statement("do");
 		begin_scope();
 
@@ -17092,9 +17149,23 @@ void CompilerMSL::emit_atomic_func_op(uint32_t result_type, uint32_t result_id, 
 		// and are a no-op otherwise. to_enclosed_unpacked_expression is the existing
 		// enclosing counterpart, so this keeps upstream's exact call shape.
 		statement(scalar_expression, " = ", to_unpacked_expression(op1), ";");
-		end_scope_decl(join("while (!", exp, " && ", scalar_expression, " == ", to_enclosed_unpacked_expression(op1), ")"));
-		if (vec4_temporary_id)
-			statement(to_expression(result_id), " = ", scalar_expression, ";");
+		if (appgl_bounded)
+		{
+			// [appgl-local] The loop ends when the exchange happened, when the value read
+			// differs from the comparator, or when the retries are used up; the last is an
+			// access that cannot succeed and gives 0.
+			const string appgl_tries = join(msl_options.appgl_native_image_atomic_tries, "u");
+			end_scope_decl(join("while (!", exp, " && ", scalar_expression, " == ",
+			                    to_enclosed_unpacked_expression(op1), " && ++", appgl_try, " < ", appgl_tries, ")"));
+			statement(to_expression(result_id), " = ", appgl_try, " < ", appgl_tries, " ? ", scalar_expression, " : ",
+			          type_to_glsl(get<SPIRType>(result_type)), "(0);");
+		}
+		else
+		{
+			end_scope_decl(join("while (!", exp, " && ", scalar_expression, " == ", to_enclosed_unpacked_expression(op1), ")"));
+			if (vec4_temporary_id)
+				statement(to_expression(result_id), " = ", scalar_expression, ";");
+		}
 		if (appgl_guard)
 			end_scope();
 
