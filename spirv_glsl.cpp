@@ -16159,6 +16159,8 @@ void CompilerGLSL::emit_instruction(const Instruction &instruction)
 	case OpGroupNonUniformQuadAllKHR:
 	case OpGroupNonUniformQuadAnyKHR:
 	case OpGroupNonUniformRotateKHR:
+	// [appgl-local] GL_NV_shader_subgroup_partitioned.
+	case OpGroupNonUniformPartitionNV:
 		emit_subgroup_op(instruction);
 		break;
 
