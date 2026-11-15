@@ -252,6 +252,9 @@ bool Compiler::block_is_pure(const SPIRBlock &block)
 		case OpAtomicAnd:
 		case OpAtomicOr:
 		case OpAtomicXor:
+		case OpAtomicFAddEXT:
+		case OpAtomicFMinEXT:
+		case OpAtomicFMaxEXT:
 			return false;
 
 		// Geometry shader builtins modify global state.
@@ -1060,6 +1063,9 @@ bool Compiler::InterfaceVariableAccessHandler::handle(Op opcode, const uint32_t 
 	case OpAtomicAnd:
 	case OpAtomicOr:
 	case OpAtomicXor:
+	case OpAtomicFAddEXT:
+	case OpAtomicFMinEXT:
+	case OpAtomicFMaxEXT:
 	case OpArrayLength:
 		// Invalid SPIR-V.
 		if (length < 3)
@@ -6241,6 +6247,9 @@ bool Compiler::InterlockedResourceAccessHandler::handle(Op opcode, const uint32_
 	case OpAtomicAnd:
 	case OpAtomicOr:
 	case OpAtomicXor:
+	case OpAtomicFAddEXT:
+	case OpAtomicFMinEXT:
+	case OpAtomicFMaxEXT:
 	{
 		if (length < 3)
 			return false;

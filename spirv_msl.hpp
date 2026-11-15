@@ -1345,6 +1345,8 @@ protected:
 		SPVFuncImplSubgroupPartitionedDf64,
 		// [appgl-local] A mesh output array holding the elements one invocation owns.
 		SPVFuncImplMeshOwnerArray,
+		// [appgl-local] The atomic memory functions on a 32-bit float made of the 32-bit unsigned atomics.
+		SPVFuncImplAppGLAtomicFloat,
 	};
 
 	// If the underlying resource has been used for comparison then duplicate loads of that resource must be too
@@ -1712,6 +1714,9 @@ protected:
 	void emit_atomic_func_op(uint32_t result_type, uint32_t result_id, const char *op, Op opcode,
 	                         uint32_t mem_order_1, uint32_t mem_order_2, bool has_mem_order_2, uint32_t op0, uint32_t op1 = 0,
 	                         bool op1_is_pointer = false, bool op1_is_literal = false, uint32_t op2 = 0);
+	// [appgl-local] A 32-bit float atomic lowered onto 32-bit unsigned atomics; false when it emitted nothing.
+	bool appgl_emit_float_atomic(uint32_t result_type, uint32_t result_id, Op opcode, uint32_t obj, uint32_t op1,
+	                             uint32_t op2, bool use_native_image_atomic);
 	const char *get_memory_order(uint32_t spv_mem_sem);
 	void add_pragma_line(const std::string &line, bool recompile_on_unique);
 	void add_typedef_line(const std::string &line);
@@ -1853,7 +1858,11 @@ protected:
 	// object inside a compare-exchange retry loop such that the dependent atomic in
 	// the success branch runs with wrong operands; a RMW read does not.
 	std::unordered_set<uint32_t> appgl_atomic_rmw_buffer_vars;
+	// [appgl-local] those of them that an atomic on a 32-bit float updates: a plain 32-bit
+	// float load from one of them is emitted the same way, on the word's bits.
+	std::unordered_set<uint32_t> appgl_atomic_float_buffer_vars;
 	void appgl_note_atomic_buffer_pointer(uint32_t ptr);
+	void appgl_note_atomic_float_buffer_pointer(uint32_t ptr);
 	std::unordered_map<uint32_t, uint32_t> fragment_output_components;
 	std::unordered_map<uint32_t, uint32_t> builtin_to_automatic_input_location;
 	std::unordered_map<uint32_t, uint32_t> builtin_to_automatic_output_location;

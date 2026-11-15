@@ -2646,6 +2646,8 @@ void CompilerMSL::extract_global_variables_from_function(uint32_t func_id, std::
 			case OpAtomicIDecrement:
 			case OpAtomicIAdd:
 			case OpAtomicFAddEXT:
+			case OpAtomicFMinEXT:
+			case OpAtomicFMaxEXT:
 			case OpAtomicISub:
 			case OpAtomicSMin:
 			case OpAtomicUMin:
@@ -10079,6 +10081,102 @@ static const char *const appgl_subgroup_partitioned_df64[] = {
 // are never read. Booleans, cast to 0 and 1 as for the logical reductions,
 // use Metal's prefix sums instead: and = no false value counted, or = a
 // true value counted, xor = an odd count of true values.
+// [appgl-local] appgl_emit_float_atomic: the atomic memory functions on a 32-bit float made of the 32-bit unsigned
+// atomics on the same word; P is a pointer to an atomic_uint in device or threadgroup memory. The loops compare and
+// write the value's bit pattern, so a NaN's payload and a zero's sign pass through as they are, and no comparison
+// depends on the compiler's floating-point mode (the add's sum is the compiler's float add). A loop writes only while
+// the word still holds the bits it read; it repeats when its weak compare-exchange fails, because another invocation
+// changed the word or spuriously.
+static const char *const appgl_atomic_float[] = {
+	"inline bool spvFloatBitsIsNaN(uint b) { return (b & 0x7fffffffu) > 0x7f800000u; }",
+	"inline bool spvFloatBitsIsSignalingNaN(uint b) { return spvFloatBitsIsNaN(b) && (b & 0x00400000u) == 0u; }",
+	"",
+	"// a < b for two values that are not NaNs, -0 below +0",
+	"inline bool spvFloatBitsLess(uint a, uint b)",
+	"{",
+	"    uint ka = (a & 0x80000000u) != 0u ? ~a : (a | 0x80000000u);",
+	"    uint kb = (b & 0x80000000u) != 0u ? ~b : (b | 0x80000000u);",
+	"    return ka < kb;",
+	"}",
+	"",
+	"// The minimum and the maximum of the stored value m and the operand v: a signaling NaN is the result (m first),",
+	"// a quiet NaN gives the other value, two numbers the smaller or the larger.",
+	"inline uint spvFloatBitsMin(uint m, uint v)",
+	"{",
+	"    if (spvFloatBitsIsSignalingNaN(m)) return m;",
+	"    if (spvFloatBitsIsSignalingNaN(v)) return v;",
+	"    if (spvFloatBitsIsNaN(m)) return v;",
+	"    if (spvFloatBitsIsNaN(v)) return m;",
+	"    return spvFloatBitsLess(v, m) ? v : m;",
+	"}",
+	"",
+	"inline uint spvFloatBitsMax(uint m, uint v)",
+	"{",
+	"    if (spvFloatBitsIsSignalingNaN(m)) return m;",
+	"    if (spvFloatBitsIsSignalingNaN(v)) return v;",
+	"    if (spvFloatBitsIsNaN(m)) return v;",
+	"    if (spvFloatBitsIsNaN(v)) return m;",
+	"    return spvFloatBitsLess(m, v) ? v : m;",
+	"}",
+	"",
+	"// Floating-point equality: no NaN is equal to anything, +0 equals -0.",
+	"inline bool spvFloatBitsEqual(uint a, uint b)",
+	"{",
+	"    if (spvFloatBitsIsNaN(a) || spvFloatBitsIsNaN(b)) return false;",
+	"    return a == b || ((a | b) & 0x7fffffffu) == 0u;",
+	"}",
+	"",
+	"template<typename P>",
+	"float spvAtomicFloatAdd(P p, float v)",
+	"{",
+	"    uint m = atomic_load_explicit(p, memory_order_relaxed);",
+	"    while (!atomic_compare_exchange_weak_explicit(p, &m, as_type<uint>(as_type<float>(m) + v), memory_order_relaxed, memory_order_relaxed))",
+	"    {",
+	"    }",
+	"    return as_type<float>(m);",
+	"}",
+	"",
+	"template<typename P>",
+	"float spvAtomicFloatExchange(P p, float v)",
+	"{",
+	"    return as_type<float>(atomic_exchange_explicit(p, as_type<uint>(v), memory_order_relaxed));",
+	"}",
+	"",
+	"template<typename P>",
+	"float spvAtomicFloatMin(P p, float v)",
+	"{",
+	"    uint b = as_type<uint>(v);",
+	"    uint m = atomic_load_explicit(p, memory_order_relaxed);",
+	"    while (spvFloatBitsMin(m, b) != m && !atomic_compare_exchange_weak_explicit(p, &m, spvFloatBitsMin(m, b), memory_order_relaxed, memory_order_relaxed))",
+	"    {",
+	"    }",
+	"    return as_type<float>(m);",
+	"}",
+	"",
+	"template<typename P>",
+	"float spvAtomicFloatMax(P p, float v)",
+	"{",
+	"    uint b = as_type<uint>(v);",
+	"    uint m = atomic_load_explicit(p, memory_order_relaxed);",
+	"    while (spvFloatBitsMax(m, b) != m && !atomic_compare_exchange_weak_explicit(p, &m, spvFloatBitsMax(m, b), memory_order_relaxed, memory_order_relaxed))",
+	"    {",
+	"    }",
+	"    return as_type<float>(m);",
+	"}",
+	"",
+	"template<typename P>",
+	"float spvAtomicFloatCompSwap(P p, float compare, float v)",
+	"{",
+	"    uint c = as_type<uint>(compare);",
+	"    uint m = atomic_load_explicit(p, memory_order_relaxed);",
+	"    while (spvFloatBitsEqual(m, c) && !atomic_compare_exchange_weak_explicit(p, &m, as_type<uint>(v), memory_order_relaxed, memory_order_relaxed))",
+	"    {",
+	"    }",
+	"    return as_type<float>(m);",
+	"}",
+	"",
+};
+
 static const char *const appgl_subgroup_scan_lanes[] = {
 	"template<typename T>",
 	"struct spvSubgroupScanMinOp",
@@ -12013,6 +12111,12 @@ void CompilerMSL::emit_custom_functions()
 
 		case SPVFuncImplSubgroupPartitionedDf64:
 			for (auto *line : appgl_subgroup_partitioned_df64)
+				statement(line);
+			break;
+
+		// [appgl-local] See appgl_atomic_float.
+		case SPVFuncImplAppGLAtomicFloat:
+			for (auto *line : appgl_atomic_float)
 				statement(line);
 			break;
 
@@ -14616,11 +14720,19 @@ void CompilerMSL::emit_instruction(const Instruction &instruction)
 			{
 				// [appgl-local] A 32-bit int/uint scalar of a storage buffer the shader also
 				// updates atomically is read through an atomic RMW of zero (see
-				// appgl_atomic_rmw_buffer_vars).
+				// appgl_atomic_rmw_buffer_vars). A 32-bit float scalar of a storage buffer that
+				// a float atomic updates (appgl_atomic_float_buffer_vars) is read the same way
+				// through the 32-bit unsigned atomic on its word: the bits come back as stored
+				// (a NaN's payload, a zero's sign).
 				auto &appgl_load_type = get<SPIRType>(ops[0]);
 				const bool appgl_rmw_load =
 				    ptr_var && appgl_atomic_rmw_buffer_vars.count(ptr_var->self) != 0 &&
 				    (appgl_load_type.basetype == SPIRType::Int || appgl_load_type.basetype == SPIRType::UInt) &&
+				    appgl_load_type.width == 32 && appgl_load_type.vecsize == 1 && appgl_load_type.columns == 1 &&
+				    appgl_load_type.array.empty() && !appgl_load_type.pointer;
+				const bool appgl_rmw_float_load =
+				    ptr_var && appgl_atomic_float_buffer_vars.count(ptr_var->self) != 0 &&
+				    appgl_load_type.basetype == SPIRType::Float &&
 				    appgl_load_type.width == 32 && appgl_load_type.vecsize == 1 && appgl_load_type.columns == 1 &&
 				    appgl_load_type.array.empty() && !appgl_load_type.pointer;
 				if (appgl_rmw_load)
@@ -14628,6 +14740,14 @@ void CompilerMSL::emit_instruction(const Instruction &instruction)
 					std::string exp = join("atomic_fetch_add_explicit((", get_variable_address_space(*ptr_var), " atomic_",
 					                       type_to_glsl(appgl_load_type), "*)", to_enclosed_pointer_expression(ptr),
 					                       ", 0, memory_order_relaxed)");
+					emit_op(ops[0], id, exp, false);
+					flush_all_atomic_capable_variables();
+				}
+				else if (appgl_rmw_float_load)
+				{
+					std::string exp = join("as_type<float>(atomic_fetch_add_explicit((", get_variable_address_space(*ptr_var),
+					                       " atomic_uint*)", to_enclosed_pointer_expression(ptr),
+					                       ", 0u, memory_order_relaxed))");
 					emit_op(ops[0], id, exp, false);
 					flush_all_atomic_capable_variables();
 				}
@@ -15146,6 +15266,15 @@ void CompilerMSL::emit_instruction(const Instruction &instruction)
 
 	case OpAtomicSMax:
 	case OpAtomicUMax:
+		MSL_AFMO(max);
+		break;
+
+	// [appgl-local] The float min and max (appgl_emit_float_atomic).
+	case OpAtomicFMinEXT:
+		MSL_AFMO(min);
+		break;
+
+	case OpAtomicFMaxEXT:
 		MSL_AFMO(max);
 		break;
 
@@ -17708,6 +17837,10 @@ void CompilerMSL::emit_atomic_func_op(uint32_t result_type, uint32_t result_id, 
 	else
 		use_native_image_atomic = false;
 
+	// [appgl-local] See appgl_emit_float_atomic.
+	if (appgl_emit_float_atomic(result_type, result_id, opcode, obj, op1, op2, use_native_image_atomic))
+		return;
+
 	if (type.width == 64)
 		SPIRV_CROSS_THROW("MSL currently does not support 64-bit atomics.");
 
@@ -18063,6 +18196,81 @@ void CompilerMSL::emit_atomic_func_op(uint32_t result_type, uint32_t result_id, 
 	flush_all_atomic_capable_variables();
 }
 
+// [appgl-local] An atomic memory function on a 32-bit float that Metal has no function for in that memory, or whose
+// compare the GL defines as a floating-point one: an add or an exchange in threadgroup memory (Metal's float atomics
+// are device-memory only), a min or a max (Metal has none for floats) and a compare-exchange (no NaN compares equal
+// and the two zeros do; the helper compares that way on the bits, whatever Metal's float compare-exchange does).
+// Each is a call of a helper made of the 32-bit unsigned atomics on the same word (SPVFuncImplAppGLAtomicFloat). The
+// device-memory add and exchange keep Metal's float atomics, and a float image of a stage translated with Metal's
+// texture atomics keeps its form (Metal's texture atomics take 32-bit integer textures). Returns false, emitting
+// nothing, for every other atomic.
+bool CompilerMSL::appgl_emit_float_atomic(uint32_t result_type, uint32_t result_id, Op opcode, uint32_t obj,
+                                          uint32_t op1, uint32_t op2, bool use_native_image_atomic)
+{
+	auto &ptr_type = expression_type(obj);
+	auto &type = get_pointee_type(ptr_type);
+	if (type.basetype != SPIRType::Float || type.width != 32 || type.vecsize != 1 || use_native_image_atomic)
+		return false;
+	const bool workgroup = ptr_type.storage == StorageClassWorkgroup;
+	const char *helper = nullptr;
+	switch (opcode)
+	{
+	case OpAtomicFAddEXT:
+		helper = workgroup ? "spvAtomicFloatAdd" : nullptr;
+		break;
+	case OpAtomicExchange:
+		helper = workgroup ? "spvAtomicFloatExchange" : nullptr;
+		break;
+	case OpAtomicFMinEXT:
+		helper = "spvAtomicFloatMin";
+		break;
+	case OpAtomicFMaxEXT:
+		helper = "spvAtomicFloatMax";
+		break;
+	case OpAtomicCompareExchange:
+		helper = "spvAtomicFloatCompSwap";
+		break;
+	default:
+		break;
+	}
+	if (!helper)
+		return false;
+	add_spv_func_and_recompile(SPVFuncImplAppGLAtomicFloat);
+
+	auto *var = maybe_get_backing_variable(obj);
+	string space;
+	if (ptr_type.storage == StorageClassImage)
+	{
+		if (var && decoration_flags_signal_volatile(ir.get_decoration_bitset(var->self)))
+			space = "volatile ";
+		space += "device";
+	}
+	else if (var && ptr_type.storage != StorageClassPhysicalStorageBuffer)
+		space = get_variable_address_space(*var);
+	else
+		space = workgroup ? "threadgroup" : "device";
+
+	string exp = join(helper, "((", space, " atomic_uint*)", to_enclosed_pointer_expression(obj), ", ",
+	                  to_unpacked_expression(op1));
+	if (opcode == OpAtomicCompareExchange)
+		exp += join(", ", to_unpacked_expression(op2));
+	exp += ")";
+
+	// The residency guard of an emulated multisample storage image (case OpImageTexelPointer).
+	const auto appgl_res_it = appgl_image_atomic_residency.find(obj);
+	if (appgl_res_it != appgl_image_atomic_residency.end())
+		exp = join("(", appgl_res_it->second, " ? ", exp, " : ", type_to_glsl(get<SPIRType>(result_type)), "(0))");
+
+	// A helper invocation makes no update (the discard checks of a fragment stage).
+	if (needs_frag_discard_checks() && !workgroup)
+		exp = join("(!", builtin_to_glsl(BuiltInHelperInvocation, StorageClassInput), " ? ", exp, " : ",
+		           type_to_glsl(get<SPIRType>(result_type)), "{})");
+
+	emit_op(result_type, result_id, exp, false);
+	flush_all_atomic_capable_variables();
+	return true;
+}
+
 // [appgl-local] Record the storage-buffer variable behind an atomic's pointer operand.
 void CompilerMSL::appgl_note_atomic_buffer_pointer(uint32_t ptr)
 {
@@ -18074,6 +18282,19 @@ void CompilerMSL::appgl_note_atomic_buffer_pointer(uint32_t ptr)
 	                          (var->storage == StorageClassUniform && has_decoration(var_type.self, DecorationBufferBlock));
 	if (buffer_block)
 		appgl_atomic_rmw_buffer_vars.insert(var->self);
+}
+
+// [appgl-local] Record the storage-buffer variable behind the pointer operand of an atomic on a 32-bit float.
+void CompilerMSL::appgl_note_atomic_float_buffer_pointer(uint32_t ptr)
+{
+	auto *var = maybe_get_backing_variable(ptr);
+	if (!var)
+		return;
+	auto &var_type = get<SPIRType>(var->basetype);
+	const bool buffer_block = var->storage == StorageClassStorageBuffer ||
+	                          (var->storage == StorageClassUniform && has_decoration(var_type.self, DecorationBufferBlock));
+	if (buffer_block)
+		appgl_atomic_float_buffer_vars.insert(var->self);
 }
 
 // Metal only supports relaxed memory order for now
@@ -27753,6 +27974,8 @@ bool CompilerMSL::OpCodePreprocessor::handle(Op opcode, const uint32_t *args, ui
 	case OpAtomicAnd:
 	case OpAtomicOr:
 	case OpAtomicXor:
+	case OpAtomicFMinEXT:
+	case OpAtomicFMaxEXT:
 	{
 		uses_atomics = true;
 		auto it = image_pointers_emulated.find(args[2]);
@@ -27765,6 +27988,8 @@ bool CompilerMSL::OpCodePreprocessor::handle(Op opcode, const uint32_t *args, ui
 		{
 			check_resource_write(args[2]);
 			self.appgl_note_atomic_buffer_pointer(args[2]);
+			if (self.get<SPIRType>(args[0]).basetype == SPIRType::Float)
+				self.appgl_note_atomic_float_buffer_pointer(args[2]);
 		}
 		break;
 	}
@@ -28109,6 +28334,8 @@ CompilerMSL::SPVFuncImpl CompilerMSL::OpCodePreprocessor::get_spv_func_impl(Op o
 	case OpAtomicAnd:
 	case OpAtomicOr:
 	case OpAtomicXor:
+	case OpAtomicFMinEXT:
+	case OpAtomicFMaxEXT:
 	case OpAtomicLoad:
 	case OpAtomicStore:
 	{
