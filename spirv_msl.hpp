@@ -1343,6 +1343,8 @@ protected:
 		// invocations by value, and the reductions and scans over one subset.
 		SPVFuncImplSubgroupPartitioned,
 		SPVFuncImplSubgroupPartitionedDf64,
+		// [appgl-local] A compute stage's derivatives across its 2x2 invocation groups.
+		SPVFuncImplQuadDerivatives,
 		// [appgl-local] A mesh output array holding the elements one invocation owns.
 		SPVFuncImplMeshOwnerArray,
 		// [appgl-local] The atomic memory functions on a 32-bit float made of the 32-bit unsigned atomics.
@@ -1920,6 +1922,11 @@ protected:
 	bool needs_local_invocation_index = false;
 	bool needs_subgroup_invocation_id = false;
 	bool needs_subgroup_size = false;
+	// [appgl-local] The derivative group of a compute stage: 0 none, 1 derivative_group_quadsNV (DerivativeGroupQuadsNV),
+	// 2 derivative_group_linearNV (DerivativeGroupLinearNV); set by compile() before the opcodes are walked.
+	uint32_t appgl_compute_derivative_group = 0;
+	void emit_appgl_compute_derivative(Op opcode, uint32_t result_type, uint32_t id, uint32_t arg);
+	bool appgl_quads_remaps_builtin(BuiltIn builtin) const;
 	// Two-way branches of the entry point whose sides hold a sub-group
 	// operation that depends on the active invocations.
 	std::unordered_set<uint32_t> subgroup_mask_branches;
