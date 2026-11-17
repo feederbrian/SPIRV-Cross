@@ -17982,14 +17982,17 @@ void CompilerMSL::emit_atomic_func_op(uint32_t result_type, uint32_t result_id, 
 	flush_all_atomic_capable_variables();
 }
 
-// [appgl-local] An atomic memory function on a 32-bit float that Metal has no function for in that memory, or whose
-// compare the GL defines as a floating-point one: an add or an exchange in threadgroup memory (Metal's float atomics
-// are device-memory only), a min or a max (Metal has none for floats) and a compare-exchange (no NaN compares equal
-// and the two zeros do; the helper compares that way on the bits, whatever Metal's float compare-exchange does).
-// Each is a call of a helper made of the 32-bit unsigned atomics on the same word (SPVFuncImplAppGLAtomicFloat). The
-// device-memory add and exchange keep Metal's float atomics, and a float image of a stage translated with Metal's
-// texture atomics keeps its form (Metal's texture atomics take 32-bit integer textures). Returns false, emitting
-// nothing, for every other atomic.
+// [appgl-local] An atomic memory function on a 32-bit float that Metal has no function for in that memory, whose
+// compare the GL defines as a floating-point one, or whose Metal form is not used: an add or an exchange in threadgroup
+// memory (Metal's float atomics are device-memory only), a min or a max (Metal has none for floats), a compare-exchange
+// (no NaN compares equal and the two zeros do; the helper compares that way on the bits, whatever Metal's float
+// compare-exchange does) and an exchange in device memory. Each is made of the 32-bit unsigned atomics on the same
+// word: a call of a helper (SPVFuncImplAppGLAtomicFloat), except the exchange in device memory, which is the unsigned
+// exchange of the value's bits in the statement itself, the operation of an integer exchange (the bits are stored and
+// returned as they are, and the statement names the word in an atomic call as Metal's float form did). An add in
+// device memory keeps Metal's float add, and a float image of a stage translated with Metal's texture atomics keeps
+// its form (Metal's texture atomics take 32-bit integer textures). Returns false, emitting nothing, for every other
+// atomic.
 bool CompilerMSL::appgl_emit_float_atomic(uint32_t result_type, uint32_t result_id, Op opcode, uint32_t obj,
                                           uint32_t op1, uint32_t op2, bool use_native_image_atomic)
 {
@@ -17999,13 +18002,15 @@ bool CompilerMSL::appgl_emit_float_atomic(uint32_t result_type, uint32_t result_
 		return false;
 	const bool workgroup = ptr_type.storage == StorageClassWorkgroup;
 	const char *helper = nullptr;
+	// The exchange in device memory: the form below the space.
+	const bool device_exchange = opcode == OpAtomicExchange && !workgroup;
 	switch (opcode)
 	{
 	case OpAtomicFAddEXT:
 		helper = workgroup ? "spvAtomicFloatAdd" : nullptr;
 		break;
 	case OpAtomicExchange:
-		helper = workgroup ? "spvAtomicFloatExchange" : nullptr;
+		helper = workgroup ? "spvAtomicFloatExchange" : "atomic_exchange_explicit";
 		break;
 	case OpAtomicFMinEXT:
 		helper = "spvAtomicFloatMin";
@@ -18021,7 +18026,8 @@ bool CompilerMSL::appgl_emit_float_atomic(uint32_t result_type, uint32_t result_
 	}
 	if (!helper)
 		return false;
-	add_spv_func_and_recompile(SPVFuncImplAppGLAtomicFloat);
+	if (!device_exchange)
+		add_spv_func_and_recompile(SPVFuncImplAppGLAtomicFloat);
 
 	auto *var = maybe_get_backing_variable(obj);
 	string space;
@@ -18036,11 +18042,21 @@ bool CompilerMSL::appgl_emit_float_atomic(uint32_t result_type, uint32_t result_
 	else
 		space = workgroup ? "threadgroup" : "device";
 
-	string exp = join(helper, "((", space, " atomic_uint*)", to_enclosed_pointer_expression(obj), ", ",
-	                  to_unpacked_expression(op1));
-	if (opcode == OpAtomicCompareExchange)
-		exp += join(", ", to_unpacked_expression(op2));
-	exp += ")";
+	string exp;
+	if (device_exchange)
+	{
+		// One unsigned exchange of the bits: what is stored and what is returned are the bits as they are.
+		exp = join("as_type<float>(", helper, "((", space, " atomic_uint*)", to_enclosed_pointer_expression(obj),
+		           ", as_type<uint>(", to_unpacked_expression(op1), "), memory_order_relaxed))");
+	}
+	else
+	{
+		exp = join(helper, "((", space, " atomic_uint*)", to_enclosed_pointer_expression(obj), ", ",
+		           to_unpacked_expression(op1));
+		if (opcode == OpAtomicCompareExchange)
+			exp += join(", ", to_unpacked_expression(op2));
+		exp += ")";
+	}
 
 	// The residency guard of an emulated multisample storage image (case OpImageTexelPointer).
 	const auto appgl_res_it = appgl_image_atomic_residency.find(obj);
