@@ -15003,6 +15003,8 @@ void CompilerMSL::emit_instruction(const Instruction &instruction)
 			emit_op(result_type, id, expr, should_forward(arg));
 			inherit_expression_dependencies(id, arg);
 		}
+		else if (maybe_emit_cooperative_matrix_op(instruction))
+			break;
 		else
 			CompilerGLSL::emit_instruction(instruction);
 		break;
@@ -15226,6 +15228,8 @@ void CompilerMSL::emit_instruction(const Instruction &instruction)
 	case OpFDiv:
 		if (appgl_fp64_emulation_enabled_for_type_id(ops[0]))
 			MSL_BFOP(appgl_df64_div);
+		else if (maybe_emit_cooperative_matrix_op(instruction))
+			break;
 		else
 			CompilerGLSL::emit_instruction(instruction);
 		break;
@@ -15233,6 +15237,8 @@ void CompilerMSL::emit_instruction(const Instruction &instruction)
 	case OpFNegate:
 		if (appgl_fp64_emulation_enabled_for_type_id(ops[0]))
 			MSL_UFOP(appgl_df64_neg);
+		else if (maybe_emit_cooperative_matrix_op(instruction))
+			break;
 		else
 			CompilerGLSL::emit_instruction(instruction);
 		break;
@@ -15241,6 +15247,8 @@ void CompilerMSL::emit_instruction(const Instruction &instruction)
 	case OpMatrixTimesScalar:
 		if (appgl_fp64_emulation_enabled_for_type_id(ops[0]))
 			MSL_BFOP(appgl_df64_mul);
+		else if (maybe_emit_cooperative_matrix_op(instruction))
+			break;
 		else
 			CompilerGLSL::emit_instruction(instruction);
 		break;
