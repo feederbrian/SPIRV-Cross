@@ -3971,8 +3971,6 @@ void CompilerMSL::add_composite_member_variable_to_interface_block(StorageClass 
                                                                    uint32_t &location, uint32_t &var_mbr_idx,
                                                                    const Bitset &interpolation_qual)
 {
-	if (is_tessellation_shader() && has_member_decoration(var_type.self, mbr_idx, DecorationComponent))
-		SPIRV_CROSS_THROW("Component decoration is not supported in tessellation shaders.");
 	if (storage == StorageClassInput && has_member_decoration(var_type.self, mbr_idx, DecorationPerVertexKHR))
 		SPIRV_CROSS_THROW("PerVertexKHR decoration is not supported in MSL.");
 
