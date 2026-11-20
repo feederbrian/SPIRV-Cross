@@ -15740,6 +15740,15 @@ void CompilerMSL::emit_instruction(const Instruction &instruction)
 			force_recompile();
 		}
 
+		// The fence OpImageRead emits orders a read after the writes before it. Nothing orders a later write after
+		// that read: a thread that reads a texel and then stores to it can see its own store in the read. A fence
+		// before the store, when the shader also reads the image, keeps the two in program order.
+		if (msl_options.readwrite_texture_fences && p_var && !has_decoration(p_var->self, DecorationNonReadable))
+		{
+			add_spv_func_and_recompile(SPVFuncImplImageFence);
+			statement("spvImageFence(", to_expression(img_id), ");");
+		}
+
 		bool forward = false;
 		uint32_t bias = 0;
 		uint32_t lod = 0;
