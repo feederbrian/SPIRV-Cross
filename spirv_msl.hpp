@@ -483,12 +483,11 @@ public:
 		// Runtime extension advertising remains owned by AppGL's FP64 module.
 		bool appgl_fp64_emulation = false;
 
-		// AppGL fork: carry 64-bit integer varyings between a vertex-style
-		// stage output and the fragment stage input as 32-bit uint words
-		// (uint2 per scalar, uint4 per 2-vector, a uint4 + uint2 / uint4 pair
-		// at two consecutive locations per 3- / 4-vector). Metal refuses
-		// long/ulong in stage IO; the words are bit-cast back in the fixup
-		// hooks, and a wide 64-bit integer vector spans two locations.
+		// AppGL fork: when true, the fork's own word transport also carries
+		// a 64-bit integer stage variable that is neither an array nor a
+		// structure member, in place of the 32-bit words SPIRV-Cross lowers
+		// it to. Arrays of 64-bit integers and 64-bit integer structure
+		// members take the fork's transport either way.
 		bool appgl_int64_stage_transport = false;
 
 		// AppGL fork: each sub-group has one active invocation, invocation 0 of a

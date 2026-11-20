@@ -3334,28 +3334,27 @@ bool CompilerMSL::add_component_variable_to_interface_block(StorageClass storage
 		return false;
 }
 
-// AppGL fork: 64-bit integer varyings ride as 32-bit uint words between a
-// vertex-style stage output and the fragment stage input, because Metal
-// refuses long/ulong in stage IO. A scalar travels as uint2, a 2-vector as
-// uint4, a 3- or 4-vector as a uint4 plus a uint2 / uint4 secondary member
-// named <m>_apw1 at the next location. The entry point keeps a local of the
-// original type and the fixup hooks bit-cast on store and load, so
-// component-wise stores never touch the interface member. A wide 64-bit
-// integer vector therefore spans two locations, as it does under the GL
-// location rules.
+// AppGL fork: Metal refuses long/ulong in stage IO. SPIRV-Cross lowers a
+// 64-bit integer stage variable to 32-bit words when it is neither an array
+// nor a structure member; the fork carries the other forms between a
+// vertex-style stage output and the fragment stage input (and a plain
+// variable too while appgl_int64_stage_transport is set). A scalar travels
+// as uint2, a 2-vector as uint4, a 3- or 4-vector as a uint4 plus a uint2 /
+// uint4 secondary member named <m>_apw1 at the next location. The entry
+// point keeps a local of the original type and the fixup hooks bit-cast on
+// store and load, so component-wise stores never touch the interface
+// member. A 3- or 4-component 64-bit integer vector spans two locations,
+// as it does under the GL and Vulkan location rules.
 uint32_t CompilerMSL::type_to_location_count(const SPIRType &type) const
 {
 	uint32_t count = CompilerGLSL::type_to_location_count(type);
-	if (msl_options.appgl_int64_stage_transport &&
-	    (type.basetype == SPIRType::Int64 || type.basetype == SPIRType::UInt64) && type.vecsize > 2)
+	if ((type.basetype == SPIRType::Int64 || type.basetype == SPIRType::UInt64) && type.vecsize > 2)
 		count *= 2;
 	return count;
 }
 
 bool CompilerMSL::int64_stage_transport_applies(StorageClass storage, const SPIRType &type) const
 {
-	if (!msl_options.appgl_int64_stage_transport)
-		return false;
 	if (type.basetype != SPIRType::Int64 && type.basetype != SPIRType::UInt64)
 		return false;
 	if (type.columns > 1 || type.vecsize > 4 || !type.array.empty())
@@ -3465,7 +3464,8 @@ void CompilerMSL::add_plain_variable_to_interface_block(StorageClass storage, co
 	if (add_component_variable_to_interface_block(storage, ib_var_ref, var, type, meta))
 		return;
 
-	const bool int64_transport = int64_stage_transport_applies(storage, type) &&
+	const bool int64_transport = msl_options.appgl_int64_stage_transport &&
+	                             int64_stage_transport_applies(storage, type) &&
 	                             !(storage == StorageClassInput && pull_model_inputs.count(var.self));
 	const SPIRType::BaseType int64_src_base = type.basetype;
 	const uint32_t int64_src_vec = type.vecsize;
@@ -3714,11 +3714,12 @@ void CompilerMSL::add_composite_variable_to_interface_block(StorageClass storage
 		usable_type = &get<SPIRType>(usable_type->parent_type);
 	while (is_array(*usable_type) || is_matrix(*usable_type))
 		usable_type = &get<SPIRType>(usable_type->parent_type);
-	const bool int64_transport = int64_stage_transport_applies(storage, *usable_type) &&
+	const bool int64_transport = !words && int64_stage_transport_applies(storage, *usable_type) &&
 	                             !(storage == StorageClassInput && pull_model_inputs.count(var.self));
 	const SPIRType::BaseType int64_src_base = usable_type->basetype;
 	const uint32_t int64_src_vec = usable_type->vecsize;
-	const uint32_t int64_elem_span = type_to_location_count(*usable_type);
+	// Each word member of a plain 64-bit variable lowered to words takes one location.
+	const uint32_t int64_elem_span = words ? 1u : type_to_location_count(*usable_type);
 	// Maps a flattened interface-member index back onto the nested local composite.
 	// Flattening order is the GLSL declaration walk: outermost array index varies
 	// slowest, matrix column fastest — so decompose column first, then array
