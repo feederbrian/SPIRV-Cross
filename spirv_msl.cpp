@@ -16201,7 +16201,7 @@ void CompilerMSL::emit_instruction(const Instruction &instruction)
 		// `spvTessLevel[<primId>].edgeTessellationFactor[<idx>]`,
 		// `spvTessLevel[<primId>].insideTessellationFactor[<idx>]`,
 		// or `spvTessLevel[<primId>].insideTessellationFactor` (triangle
-		// inner scalar)).
+		// inner scalar)). A store of the whole array is unrolled instead.
 		if (msl_options.use_full_precision_tess_level_buffer && is_tesc_shader())
 		{
 			auto *target_var = maybe_get_backing_variable(ops[0]);
@@ -16223,7 +16223,29 @@ void CompilerMSL::emit_instruction(const Instruction &instruction)
 					std::string lhs = to_expression(ops[0]);
 					std::string idx_expr;
 					std::string base_offset_expr;
-					if (bi == BuiltInTessLevelOuter)
+					if (is_array(get_pointee_type(expression_type(ops[0]))))
+					{
+						// A store of the whole array has no element index in
+						// its expression (and for the inner levels it looks
+						// like the triangle scalar below). Write each level
+						// the half-precision store unrolled above writes, in
+						// the form an element store writes it. Only the entry
+						// point has the buffer in scope; elsewhere the levels
+						// are a parameter, and as for an element store there,
+						// nothing is written.
+						if (current_function && current_function->self == ir.default_entry_point)
+						{
+							const uint32_t count = get_physical_tess_level_array_size(bi);
+							const std::string base =
+							    bi == BuiltInTessLevelOuter ? std::string() : join(outer_count, "u + ");
+							for (uint32_t i = 0; i < count; i++)
+							{
+								statement("spvTessLevelFull[", to_expression(builtin_primitive_id_id), " * ", stride,
+								          "u + ", base, i, "] = ", to_expression(ops[1]), "[", i, "];");
+							}
+						}
+					}
+					else if (bi == BuiltInTessLevelOuter)
 					{
 						const std::string marker = ".edgeTessellationFactor[";
 						size_t pos = lhs.find(marker);
