@@ -14797,9 +14797,16 @@ void CompilerMSL::emit_instruction(const Instruction &instruction)
 				    appgl_load_type.basetype == SPIRType::Float &&
 				    appgl_load_type.width == 32 && appgl_load_type.vecsize == 1 && appgl_load_type.columns == 1 &&
 				    appgl_load_type.array.empty() && !appgl_load_type.pointer;
+				// The pointer of the read is volatile. From MSL 4.1 on the header also declares non-volatile
+				// atomic overloads, and through those the compiler reduces an add of zero to a plain load,
+				// which is the read this rule exists to avoid. Before 4.1 every atomic overload is volatile and
+				// the qualifier changes nothing. A block that is volatile already carries it in its address space.
+				const std::string appgl_rmw_space =
+				    (appgl_rmw_load || appgl_rmw_float_load) ? get_variable_address_space(*ptr_var) : std::string();
+				const char *appgl_rmw_volatile = appgl_rmw_space.compare(0, 9, "volatile ") == 0 ? "" : "volatile ";
 				if (appgl_rmw_load)
 				{
-					std::string exp = join("atomic_fetch_add_explicit((", get_variable_address_space(*ptr_var), " atomic_",
+					std::string exp = join("atomic_fetch_add_explicit((", appgl_rmw_volatile, appgl_rmw_space, " atomic_",
 					                       type_to_glsl(appgl_load_type), "*)", to_enclosed_pointer_expression(ptr),
 					                       ", 0, memory_order_relaxed)");
 					emit_op(ops[0], id, exp, false);
@@ -14807,7 +14814,7 @@ void CompilerMSL::emit_instruction(const Instruction &instruction)
 				}
 				else if (appgl_rmw_float_load)
 				{
-					std::string exp = join("as_type<float>(atomic_fetch_add_explicit((", get_variable_address_space(*ptr_var),
+					std::string exp = join("as_type<float>(atomic_fetch_add_explicit((", appgl_rmw_volatile, appgl_rmw_space,
 					                       " atomic_uint*)", to_enclosed_pointer_expression(ptr),
 					                       ", 0u, memory_order_relaxed))");
 					emit_op(ops[0], id, exp, false);
