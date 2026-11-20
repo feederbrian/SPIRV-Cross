@@ -874,11 +874,6 @@ public:
 		// LOD lowering.
 		bool sample_dref_lod_cube_as_nearest_level = false;
 
-		// AppGL fork: true types a resource the shader uses with a depth comparison as a depth texture
-		// (depth2d<T>, depthcube<T>, ...) and calls the comparison on it directly; false declares every
-		// sampled resource as its plain texture type and casts it with spvDepthCast() at each Dref call.
-		bool appgl_depth_typed_comparison_samplers = false;
-
 		// MSL doesn't guarantee coherence between writes and subsequent reads of read_write textures.
 		// This inserts fences before each read of a read_write texture to ensure coherency.
 		// If you're sure you never rely on this, you can set this to false for a possible performance improvement.
