@@ -19442,7 +19442,15 @@ string CompilerMSL::to_function_args(const TextureFunctionArguments &args, bool 
 		if (uses_rect_gather_helper)
 		{
 			auto *combined = maybe_get<SPIRCombinedImageSampler>(img);
-			farg_str += to_expression(combined ? combined->image : img);
+			string img_expr = to_expression(combined ? combined->image : img);
+			// The comparison helper calls gather_compare, which Metal defines on depth2d<T>:
+			// a texture declared with its plain type is cast as every other Dref call casts it.
+			if (args.dref && !msl_options.appgl_depth_typed_comparison_samplers)
+			{
+				add_spv_func_and_recompile(SPVFuncImplDepthCast);
+				img_expr = join("spvDepthCast(", img_expr, ")");
+			}
+			farg_str += img_expr;
 			if (args.has_array_offsets)
 			{
 				forward = forward && should_forward(args.offset);
