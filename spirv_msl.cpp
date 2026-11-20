@@ -28009,8 +28009,9 @@ void CompilerMSL::analyze_sampled_image_usage()
 //
 // Walks the SPIR-V module's TCS user-varying outputs and partitions them
 // into two classes:
-//  * TES-consumed — at least one location in `outputs_by_location` (or
-//    builtin in `outputs_by_builtin`) matches. Left untouched; will land
+//  * TES-consumed — an entry of `outputs_by_location` (or
+//    `outputs_by_builtin`) carries its name, or, when no output claims an
+//    entry by name, sits at its location. Left untouched; will land
 //    in main0_out / the per-CP device buffer.
 //  * TCS-internal — no match in the API-set maps. Marked masked via
 //    `mask_stage_output_by_location`. The existing
@@ -28106,6 +28107,17 @@ void CompilerMSL::classify_tcs_outputs_by_consumption()
 
 		if (consumed_names.count(name))
 			return; // TES-consumed, leave in main0_out.
+
+		// An output and an input that both have a location match by that
+		// location, whatever their names (a SPIR-V module's interface
+		// matches by location alone), so a consumer input named otherwise
+		// still reads this output. The entries the dedup above leaves are
+		// the consumer inputs no output of this shader claims by name; one
+		// at this output's location and component consumes it.
+		if (has_decoration(var.self, DecorationLocation) &&
+		    outputs_by_location.count({ get_decoration(var.self, DecorationLocation),
+		                                get_decoration(var.self, DecorationComponent) }))
+			return; // TES-consumed by location, leave in main0_out.
 
 		// TCS-internal: assign a synthetic Location decoration (high
 		// range, won't collide with natural varying locations) and add
