@@ -3337,8 +3337,7 @@ bool CompilerMSL::add_component_variable_to_interface_block(StorageClass storage
 // AppGL fork: Metal refuses long/ulong in stage IO. SPIRV-Cross lowers a
 // 64-bit integer stage variable to 32-bit words when it is neither an array
 // nor a structure member; the fork carries the other forms between a
-// vertex-style stage output and the fragment stage input (and a plain
-// variable too while appgl_int64_stage_transport is set). A scalar travels
+// vertex-style stage output and the fragment stage input. A scalar travels
 // as uint2, a 2-vector as uint4, a 3- or 4-vector as a uint4 plus a uint2 /
 // uint4 secondary member named <m>_apw1 at the next location. The entry
 // point keeps a local of the original type and the fixup hooks bit-cast on
@@ -3464,12 +3463,6 @@ void CompilerMSL::add_plain_variable_to_interface_block(StorageClass storage, co
 	if (add_component_variable_to_interface_block(storage, ib_var_ref, var, type, meta))
 		return;
 
-	const bool int64_transport = msl_options.appgl_int64_stage_transport &&
-	                             int64_stage_transport_applies(storage, type) &&
-	                             !(storage == StorageClassInput && pull_model_inputs.count(var.self));
-	const SPIRType::BaseType int64_src_base = type.basetype;
-	const uint32_t int64_src_vec = type.vecsize;
-
 	bool pad_fragment_output = has_decoration(var.self, DecorationLocation) &&
 	                           msl_options.pad_fragment_output_components &&
 	                           get_entry_point().model == ExecutionModelFragment && storage == StorageClassOutput;
@@ -3508,24 +3501,7 @@ void CompilerMSL::add_plain_variable_to_interface_block(StorageClass storage, co
 			qual_var_name += ".interpolate_at_center()";
 	}
 
-	if (int64_transport)
-	{
-		entry_func.add_local_variable(var.self);
-		vars_needing_early_declaration.push_back(var.self);
-		if (storage == StorageClassOutput)
-		{
-			entry_func.fixup_hooks_out.push_back([=, &var]() {
-				statement(int64_transport_store(ib_var_ref, mbr_name, int64_src_base, int64_src_vec, to_name(var.self)));
-			});
-		}
-		else
-		{
-			entry_func.fixup_hooks_in.push_back([=, &var]() {
-				statement(int64_transport_load(ib_var_ref, mbr_name, int64_src_base, int64_src_vec, to_name(var.self)));
-			});
-		}
-	}
-	else if (padded_output || padded_input)
+	if (padded_output || padded_input)
 	{
 		entry_func.add_local_variable(var.self);
 		vars_needing_early_declaration.push_back(var.self);
@@ -3550,7 +3526,7 @@ void CompilerMSL::add_plain_variable_to_interface_block(StorageClass storage, co
 
 	if (var.storage == StorageClassOutput && var.initializer != ID(0))
 	{
-		if (padded_output || padded_input || int64_transport)
+		if (padded_output || padded_input)
 		{
 			entry_func.fixup_hooks_in.push_back(
 			    [=, &var]() { statement(to_name(var.self), " = ", to_expression(var.initializer), ";"); });
@@ -3650,9 +3626,6 @@ void CompilerMSL::add_plain_variable_to_interface_block(StorageClass storage, co
 			set_member_decoration(ib_type.self, ib_mbr_idx, DecorationSample);
 	}
 
-	if (int64_transport)
-		int64_transport_member(ib_type, ib_mbr_idx, int64_src_vec, is_flat);
-
 	set_extended_member_decoration(ib_type.self, ib_mbr_idx, SPIRVCrossDecorationInterfaceOrigID, var.self);
 }
 
@@ -3698,7 +3671,7 @@ void CompilerMSL::add_composite_variable_to_interface_block(StorageClass storage
 			elem_cnt *= n;
 		}
 	}
-	bool words = !msl_options.appgl_int64_stage_transport && is_64bit_integer_interface(var_type);
+	bool words = is_64bit_integer_interface(var_type);
 	if (words)
 		elem_cnt = (var_type.vecsize + 1) / 2;
 
@@ -3913,17 +3886,17 @@ void CompilerMSL::add_composite_variable_to_interface_block(StorageClass storage
 								lerp_call = ".interpolate_at_center()";
 							statement(to_name(var.self), flat_index_expr(i), " = ", ib_var_ref, ".", mbr_name, lerp_call, ";");
 						}
-						else if (int64_transport)
-						{
-							statement(int64_transport_load(ib_var_ref, mbr_name, int64_src_base, int64_src_vec,
-							                               join(to_name(var.self), flat_index_expr(i))));
-						}
 						else if (words)
 						{
 							auto part = var_type;
 							part.vecsize = mbr_type.vecsize / 2;
 							statement(to_name(var.self), interface_word_swizzle(var_type, i), " = as_type<", type_to_glsl(part), ">(",
 							          ib_var_ref, ".", mbr_name, ");");
+						}
+						else if (int64_transport)
+						{
+							statement(int64_transport_load(ib_var_ref, mbr_name, int64_src_base, int64_src_vec,
+							                               join(to_name(var.self), flat_index_expr(i))));
 						}
 						else
 						{
@@ -3943,14 +3916,14 @@ void CompilerMSL::add_composite_variable_to_interface_block(StorageClass storage
 							    remap_swizzle(padded_type, usable_type->vecsize, var_ref),
 							    ";");
 						}
+						else if (words)
+							statement(ib_var_ref, ".", mbr_name, " = as_type<", type_to_glsl(mbr_type), ">(", to_name(var.self),
+							          interface_word_swizzle(var_type, i), ");");
 						else if (flatten_from_ib_var)
 							statement(ib_var_ref, ".", mbr_name, " = ", ib_var_ref, ".", flatten_from_ib_mbr_name, "[", i,
 							          "];");
 						else if (int64_transport)
 							statement(int64_transport_store(ib_var_ref, mbr_name, int64_src_base, int64_src_vec, var_ref));
-						else if (words)
-							statement(ib_var_ref, ".", mbr_name, " = as_type<", type_to_glsl(mbr_type), ">(", to_name(var.self),
-							          interface_word_swizzle(var_type, i), ");");
 						else
 							statement(ib_var_ref, ".", mbr_name, " = ", var_ref, ";");
 					});
@@ -5012,7 +4985,7 @@ void CompilerMSL::add_variable_to_interface_block(StorageClass storage, const st
 		{
 			// stripped inputs are read in place, so 64-bit words could not be put back together there.
 			bool is_composite_type = is_matrix(var_type) || is_array(var_type) ||
-			                         (!msl_options.appgl_int64_stage_transport && is_64bit_integer_interface(var_type) && !(meta.strip_array && storage == StorageClassInput));
+			                         (is_64bit_integer_interface(var_type) && !(meta.strip_array && storage == StorageClassInput));
 			bool storage_is_stage_io = variable_storage_requires_stage_io(storage);
 			bool attribute_load_store = storage == StorageClassInput && get_execution_model() != ExecutionModelFragment;
 
@@ -30897,12 +30870,12 @@ void CompilerMSL::emit_mesh_outputs()
 
 			auto &elem_type = get_variable_element_type(orig);
 			uint32_t part = get_member_decoration(type_vert.self, index, DecorationIndex);
-			if (!(!msl_options.appgl_int64_stage_transport && is_64bit_integer_interface(elem_type)) && builtin != BuiltInClipDistance &&
+			if (!is_64bit_integer_interface(elem_type) && builtin != BuiltInClipDistance &&
 			    builtin != BuiltInCullDistance && has_member_decoration(type_vert.self, index, DecorationIndex))
 				access += join("[", part, "]");
 
 			string value = join(to_name(orig_var), "[spvVI]", access);
-			if (!msl_options.appgl_int64_stage_transport && is_64bit_integer_interface(elem_type))
+			if (is_64bit_integer_interface(elem_type))
 				value = join("as_type<", type_to_glsl(get<SPIRType>(type_vert.member_types[index])), ">(", value,
 				             interface_word_swizzle(elem_type, part), ")");
 			statement("spvV.", to_member_name(type_vert, index), " = ", value, ";");
@@ -31022,11 +30995,11 @@ void CompilerMSL::emit_mesh_outputs()
 				}
 				auto &elem_type = get_variable_element_type(orig);
 				uint32_t part = get_member_decoration(type_prim.self, index, DecorationIndex);
-				if (!(!msl_options.appgl_int64_stage_transport && is_64bit_integer_interface(elem_type)) && has_member_decoration(type_prim.self, index, DecorationIndex))
+				if (!is_64bit_integer_interface(elem_type) && has_member_decoration(type_prim.self, index, DecorationIndex))
 					access += join("[", part, "]");
 
 				string value = join(to_name(orig_var), "[spvPI]", access);
-				if (!msl_options.appgl_int64_stage_transport && is_64bit_integer_interface(elem_type))
+				if (is_64bit_integer_interface(elem_type))
 					value = join("as_type<", type_to_glsl(get<SPIRType>(type_prim.member_types[index])), ">(", value,
 					             interface_word_swizzle(elem_type, part), ")");
 				statement("spvP.", to_member_name(type_prim, index), " = ", value, ";");

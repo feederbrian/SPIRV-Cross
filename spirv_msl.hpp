@@ -483,13 +483,6 @@ public:
 		// Runtime extension advertising remains owned by AppGL's FP64 module.
 		bool appgl_fp64_emulation = false;
 
-		// AppGL fork: when true, the fork's own word transport also carries
-		// a 64-bit integer stage variable that is neither an array nor a
-		// structure member, in place of the 32-bit words SPIRV-Cross lowers
-		// it to. Arrays of 64-bit integers and 64-bit integer structure
-		// members take the fork's transport either way.
-		bool appgl_int64_stage_transport = false;
-
 		// AppGL fork: each sub-group has one active invocation, invocation 0 of a
 		// sub-group of fixed_subgroup_size invocations (32 when that is zero). The
 		// sub-group built-ins become constants, and every sub-group operation an
