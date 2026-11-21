@@ -525,6 +525,19 @@ public:
 		bool appgl_native_image_atomic_guard = false;
 		uint32_t appgl_native_image_atomic_tries = 64;
 
+		// AppGL fork: the atomic memory functions on 64-bit integers, which Metal has
+		// no function for that returns the old value, are made under a 32-bit lock
+		// word: the invocation that holds the lock reads and writes the value's two
+		// 32-bit words with 32-bit atomics. A threadgroup's 64-bit atomics take one
+		// lock word of threadgroup memory; buffer memory takes a lock of a table of
+		// 4096 words (word 4096 counts the operations made without the lock after
+		// the bounded tries ran out) that the runtime binds at
+		// appgl_atomic64_lock_buffer_index, chosen by the value's address. Every
+		// stage with a 64-bit atomic declares the table. When false, a 64-bit atomic
+		// is refused.
+		bool appgl_atomic64_lock = false;
+		uint32_t appgl_atomic64_lock_buffer_index = 30;
+
 		// AppGL fork addition (phase-3B-metal-tess-TF): when set, a
 		// tessellation evaluation shader is translated as a compute
 		// kernel rather than a `[[patch(...)]] vertex` function.
@@ -1336,6 +1349,8 @@ protected:
 		SPVFuncImplMeshOwnerArray,
 		// [appgl-local] The atomic memory functions on a 32-bit float made of the 32-bit unsigned atomics.
 		SPVFuncImplAppGLAtomicFloat,
+		// [appgl-local] The atomic memory functions on 64-bit integers under a lock word.
+		SPVFuncImplAppGLAtomic64,
 	};
 
 	// If the underlying resource has been used for comparison then duplicate loads of that resource must be too
@@ -1706,6 +1721,9 @@ protected:
 	// [appgl-local] A 32-bit float atomic lowered onto 32-bit unsigned atomics; false when it emitted nothing.
 	bool appgl_emit_float_atomic(uint32_t result_type, uint32_t result_id, Op opcode, uint32_t obj, uint32_t op1,
 	                             uint32_t op2, bool use_native_image_atomic);
+	// [appgl-local] A 64-bit integer atomic made under a lock word (appgl_atomic64_lock); false when it emitted nothing.
+	bool appgl_emit_atomic64(uint32_t result_type, uint32_t result_id, Op opcode, uint32_t obj, uint32_t op1,
+	                         uint32_t op2);
 	const char *get_memory_order(uint32_t spv_mem_sem);
 	void add_pragma_line(const std::string &line, bool recompile_on_unique);
 	void add_typedef_line(const std::string &line);
@@ -1852,6 +1870,15 @@ protected:
 	std::unordered_set<uint32_t> appgl_atomic_float_buffer_vars;
 	void appgl_note_atomic_buffer_pointer(uint32_t ptr);
 	void appgl_note_atomic_float_buffer_pointer(uint32_t ptr);
+	// [appgl-local] appgl_atomic64_lock: the pointer operands of the module's 64-bit integer atomics on threadgroup or
+	// buffer memory, whether one is on threadgroup memory, the storage-buffer variables one updates (a plain 64-bit
+	// integer load from one is read through atomic adds of zero on its words), and the lock variables made for them.
+	std::unordered_set<uint32_t> appgl_atomic64_pointers;
+	std::unordered_set<uint32_t> appgl_atomic64_buffer_vars;
+	bool appgl_atomic64_workgroup = false;
+	uint32_t appgl_atomic64_lock_id = 0;
+	uint32_t appgl_atomic64_table_id = 0;
+	void appgl_note_atomic64(uint32_t ptr, uint32_t ptr_type_id);
 	std::unordered_map<uint32_t, uint32_t> fragment_output_components;
 	std::unordered_map<uint32_t, uint32_t> builtin_to_automatic_input_location;
 	std::unordered_map<uint32_t, uint32_t> builtin_to_automatic_output_location;

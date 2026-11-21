@@ -1457,6 +1457,64 @@ void CompilerMSL::build_implicit_builtins()
 		buffer_size_buffer_id = var_id;
 	}
 
+	// [appgl-local] appgl_atomic64_lock: the lock words of the module's 64-bit atomics. A threadgroup's lock is a
+	// threadgroup word (localized into the entry point with the other threadgroup variables) that every invocation
+	// clears at the entry point before a threadgroup barrier, so no invocation takes it before it is clear; the lock
+	// table of buffer memory, with its give-up count, is a buffer the runtime binds.
+	if (!appgl_atomic64_pointers.empty())
+	{
+		if (appgl_atomic64_workgroup && !appgl_atomic64_lock_id)
+		{
+			uint32_t offset = ir.increase_bound_by(2);
+			uint32_t ptr_type_id = offset;
+			uint32_t var_id = offset + 1;
+			SPIRType uint_type_pointer = get_uint_type();
+			uint_type_pointer.op = OpTypePointer;
+			uint_type_pointer.pointer = true;
+			uint_type_pointer.pointer_depth++;
+			uint_type_pointer.parent_type = get_uint_type_id();
+			uint_type_pointer.storage = StorageClassWorkgroup;
+			set<SPIRType>(ptr_type_id, uint_type_pointer);
+			set<SPIRVariable>(var_id, ptr_type_id, StorageClassWorkgroup);
+			set_name(var_id, "spvAtomic64Lock");
+			global_variables.push_back(var_id);
+			appgl_atomic64_lock_id = var_id;
+			auto &entry_func = get<SPIRFunction>(ir.default_entry_point);
+			entry_func.fixup_hooks_in.push_back([this]() {
+				statement("atomic_store_explicit((threadgroup atomic_uint*)&", to_name(appgl_atomic64_lock_id),
+				          ", 0u, memory_order_relaxed);");
+				statement("threadgroup_barrier(mem_flags::mem_threadgroup);");
+			});
+		}
+		if (!appgl_atomic64_table_id)
+		{
+			uint32_t offset = ir.increase_bound_by(3);
+			uint32_t type_ptr_id = offset;
+			uint32_t type_ptr_ptr_id = offset + 1;
+			uint32_t var_id = offset + 2;
+			SPIRType uint_type_pointer = get_uint_type();
+			uint_type_pointer.op = OpTypePointer;
+			uint_type_pointer.pointer = true;
+			uint_type_pointer.pointer_depth++;
+			uint_type_pointer.parent_type = get_uint_type_id();
+			uint_type_pointer.storage = StorageClassStorageBuffer;
+			set<SPIRType>(type_ptr_id, uint_type_pointer);
+			set_decoration(type_ptr_id, DecorationArrayStride, 4);
+			SPIRType uint_type_pointer2 = uint_type_pointer;
+			uint_type_pointer2.pointer_depth++;
+			uint_type_pointer2.parent_type = type_ptr_id;
+			set<SPIRType>(type_ptr_ptr_id, uint_type_pointer2);
+			set<SPIRVariable>(var_id, type_ptr_ptr_id, StorageClassUniformConstant);
+			set_name(var_id, "spvAtomic64Locks");
+			// This should never match anything.
+			set_decoration(var_id, DecorationDescriptorSet, ~(7u));
+			set_decoration(var_id, DecorationBinding, msl_options.appgl_atomic64_lock_buffer_index);
+			set_extended_decoration(var_id, SPIRVCrossDecorationResourceIndexPrimary,
+			                        msl_options.appgl_atomic64_lock_buffer_index);
+			appgl_atomic64_table_id = var_id;
+		}
+	}
+
 	if (needs_view_mask_buffer())
 	{
 		uint32_t var_id = build_constant_uint_array_pointer();
@@ -2231,6 +2289,9 @@ string CompilerMSL::compile()
 		add_active_interface_variable(swizzle_buffer_id);
 	if (buffer_size_buffer_id)
 		add_active_interface_variable(buffer_size_buffer_id);
+	// [appgl-local] See appgl_atomic64_lock.
+	if (appgl_atomic64_table_id)
+		add_active_interface_variable(appgl_atomic64_table_id);
 	if (view_mask_buffer_id)
 		add_active_interface_variable(view_mask_buffer_id);
 	if (dynamic_offsets_buffer_id)
@@ -2560,6 +2621,44 @@ void CompilerMSL::extract_global_variables_from_function(uint32_t func_id, std::
 		{
 			auto ops = stream(i);
 			auto op = static_cast<Op>(i.op);
+
+			// [appgl-local] A 64-bit atomic (appgl_atomic64_lock) takes the lock variables: the function that makes
+			// one, and every function that calls it, receives them as arguments.
+			if (!appgl_atomic64_pointers.empty())
+			{
+				uint32_t appgl_ptr = 0;
+				switch (op)
+				{
+				case OpAtomicStore:
+					appgl_ptr = ops[0];
+					break;
+				case OpAtomicLoad:
+				case OpAtomicExchange:
+				case OpAtomicCompareExchange:
+				case OpAtomicIIncrement:
+				case OpAtomicIDecrement:
+				case OpAtomicIAdd:
+				case OpAtomicISub:
+				case OpAtomicSMin:
+				case OpAtomicUMin:
+				case OpAtomicSMax:
+				case OpAtomicUMax:
+				case OpAtomicAnd:
+				case OpAtomicOr:
+				case OpAtomicXor:
+					appgl_ptr = ops[2];
+					break;
+				default:
+					break;
+				}
+				if (appgl_ptr != 0 && appgl_atomic64_pointers.count(appgl_ptr) != 0)
+				{
+					if (appgl_atomic64_lock_id)
+						added_arg_ids.insert(appgl_atomic64_lock_id);
+					if (appgl_atomic64_table_id)
+						added_arg_ids.insert(appgl_atomic64_table_id);
+				}
+			}
 
 			switch (op)
 			{
@@ -10159,6 +10258,108 @@ static const char *const appgl_atomic_float[] = {
 	"",
 };
 
+// [appgl-local] appgl_emit_atomic64: the atomic memory functions on 64-bit integers, which Metal has no function for
+// that returns the old value, made under a 32-bit lock word. The invocation that takes the lock reads the value's two
+// 32-bit words (the low one first) through atomic adds of zero, writes them back with atomic stores when the value
+// changes, and releases the lock, with a sequentially consistent fence after the acquire and before the release (the
+// fence functions exist from MSL 3.2; below it they are empty). The words are reached through volatile pointers, as the
+// read rule of a 32-bit word reaches its word: from MSL 4.1 on, an add of zero through a non-volatile pointer is reduced
+// to a plain load. The two words are joined by a bit cast and never by widening an atomic's result: the Metal compiler
+// of one GPU family cannot build a 32-bit atomic load whose result is widened to 64 bits. The section runs in the branch
+// of the loop that took the lock, so the invocations of one SIMD-group do not wait on each other at the loop's exit;
+// the loop is bounded, and an invocation that used every try makes its operation without the lock and counts it in
+// word 4096 of the lock table. Operation codes: 0 add, 1 subtract, 2 signed min, 3 unsigned min, 4 signed max,
+// 5 unsigned max, 6 and, 7 or, 8 xor, 9 exchange (a store), 10 compare-exchange (a the value, b the comparator), 11 load.
+static const char *const appgl_atomic64[] = {
+	"inline ulong spvAtomic64Apply(uint op, ulong m, ulong a, ulong b)",
+	"{",
+	"    switch (op)",
+	"    {",
+	"        case 0u: return m + a;",
+	"        case 1u: return m - a;",
+	"        case 2u: return as_type<long>(a) < as_type<long>(m) ? a : m;",
+	"        case 3u: return a < m ? a : m;",
+	"        case 4u: return as_type<long>(a) > as_type<long>(m) ? a : m;",
+	"        case 5u: return a > m ? a : m;",
+	"        case 6u: return m & a;",
+	"        case 7u: return m | a;",
+	"        case 8u: return m ^ a;",
+	"        case 9u: return a;",
+	"        case 10u: return m == b ? a : m;",
+	"        default: return m;",
+	"    }",
+	"}",
+	"",
+	"template<typename W>",
+	"inline ulong spvAtomic64Read(W w)",
+	"{",
+	"    uint lo = atomic_fetch_add_explicit(&w[0], 0u, memory_order_relaxed);",
+	"    uint hi = atomic_fetch_add_explicit(&w[1], 0u, memory_order_relaxed);",
+	"    return as_type<ulong>(uint2(lo, hi));",
+	"}",
+	"",
+	"template<typename W>",
+	"inline void spvAtomic64Write(W w, ulong v)",
+	"{",
+	"    atomic_store_explicit(&w[0], uint(v), memory_order_relaxed);",
+	"    atomic_store_explicit(&w[1], uint(v >> 32), memory_order_relaxed);",
+	"}",
+	"",
+	"#if __METAL_VERSION__ >= 320",
+	"inline void spvAtomic64Fence(threadgroup atomic_uint*) { atomic_thread_fence(mem_flags::mem_threadgroup, memory_order_seq_cst, thread_scope_threadgroup); }",
+	"inline void spvAtomic64Fence(volatile threadgroup atomic_uint*) { atomic_thread_fence(mem_flags::mem_threadgroup, memory_order_seq_cst, thread_scope_threadgroup); }",
+	"inline void spvAtomic64Fence(device atomic_uint*) { atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device); }",
+	"inline void spvAtomic64Fence(volatile device atomic_uint*) { atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device); }",
+	"#else",
+	"template<typename W>",
+	"inline void spvAtomic64Fence(W) {}",
+	"#endif",
+	"",
+	"// The lock of buffer memory: a word of the table chosen by the value's address.",
+	"template<typename W>",
+	"inline device atomic_uint* spvAtomic64LockOf(device atomic_uint* table, W w)",
+	"{",
+	"    ulong a = reinterpret_cast<ulong>(w) >> 3;",
+	"    uint h = uint(a) ^ uint(a >> 32);",
+	"    h ^= h >> 16;",
+	"    h *= 0x7feb352du;",
+	"    h ^= h >> 15;",
+	"    return table + (h & 4095u);",
+	"}",
+	"",
+	"template<typename L, typename W>",
+	"ulong spvAtomic64Locked(L lock, W w, uint op, ulong a, ulong b, device atomic_uint* table)",
+	"{",
+	"    ulong m = 0ul;",
+	"    bool done = false;",
+	"    for (uint t = 0u; t < 1048576u && !done; t++)",
+	"    {",
+	"        uint z = 0u;",
+	"        if (atomic_compare_exchange_weak_explicit(lock, &z, 1u, memory_order_relaxed, memory_order_relaxed))",
+	"        {",
+	"            spvAtomic64Fence(w);",
+	"            m = spvAtomic64Read(w);",
+	"            ulong n = spvAtomic64Apply(op, m, a, b);",
+	"            if (n != m)",
+	"                spvAtomic64Write(w, n);",
+	"            spvAtomic64Fence(w);",
+	"            atomic_store_explicit(lock, 0u, memory_order_relaxed);",
+	"            done = true;",
+	"        }",
+	"    }",
+	"    if (!done)",
+	"    {",
+	"        m = spvAtomic64Read(w);",
+	"        ulong n = spvAtomic64Apply(op, m, a, b);",
+	"        if (n != m)",
+	"            spvAtomic64Write(w, n);",
+	"        atomic_fetch_add_explicit(&table[4096], 1u, memory_order_relaxed);",
+	"    }",
+	"    return m;",
+	"}",
+	"",
+};
+
 static const char *const appgl_subgroup_scan_lanes[] = {
 	"template<typename T>",
 	"struct spvSubgroupScanMinOp",
@@ -12153,6 +12354,12 @@ void CompilerMSL::emit_custom_functions()
 		// [appgl-local] See appgl_atomic_float.
 		case SPVFuncImplAppGLAtomicFloat:
 			for (auto *line : appgl_atomic_float)
+				statement(line);
+			break;
+
+		// [appgl-local] See appgl_atomic64.
+		case SPVFuncImplAppGLAtomic64:
+			for (auto *line : appgl_atomic64)
 				statement(line);
 			break;
 
@@ -14771,12 +14978,20 @@ void CompilerMSL::emit_instruction(const Instruction &instruction)
 				    appgl_load_type.basetype == SPIRType::Float &&
 				    appgl_load_type.width == 32 && appgl_load_type.vecsize == 1 && appgl_load_type.columns == 1 &&
 				    appgl_load_type.array.empty() && !appgl_load_type.pointer;
+				// A 64-bit integer scalar of a storage buffer that a 64-bit atomic updates (appgl_atomic64_lock) is
+				// read the same way, word by word, by the helper spvAtomic64Read.
+				const bool appgl_rmw64_load =
+				    ptr_var && appgl_atomic64_buffer_vars.count(ptr_var->self) != 0 &&
+				    (appgl_load_type.basetype == SPIRType::Int64 || appgl_load_type.basetype == SPIRType::UInt64) &&
+				    appgl_load_type.vecsize == 1 && appgl_load_type.columns == 1 &&
+				    appgl_load_type.array.empty() && !appgl_load_type.pointer;
 				// The pointer of the read is volatile. From MSL 4.1 on the header also declares non-volatile
 				// atomic overloads, and through those the compiler reduces an add of zero to a plain load,
 				// which is the read this rule exists to avoid. Before 4.1 every atomic overload is volatile and
 				// the qualifier changes nothing. A block that is volatile already carries it in its address space.
-				const std::string appgl_rmw_space =
-				    (appgl_rmw_load || appgl_rmw_float_load) ? get_variable_address_space(*ptr_var) : std::string();
+				const std::string appgl_rmw_space = (appgl_rmw_load || appgl_rmw_float_load || appgl_rmw64_load) ?
+				                                        get_variable_address_space(*ptr_var) :
+				                                        std::string();
 				const char *appgl_rmw_volatile = appgl_rmw_space.compare(0, 9, "volatile ") == 0 ? "" : "volatile ";
 				if (appgl_rmw_load)
 				{
@@ -14791,6 +15006,16 @@ void CompilerMSL::emit_instruction(const Instruction &instruction)
 					std::string exp = join("as_type<float>(atomic_fetch_add_explicit((", appgl_rmw_volatile, appgl_rmw_space,
 					                       " atomic_uint*)", to_enclosed_pointer_expression(ptr),
 					                       ", 0u, memory_order_relaxed))");
+					emit_op(ops[0], id, exp, false);
+					flush_all_atomic_capable_variables();
+				}
+				else if (appgl_rmw64_load)
+				{
+					add_spv_func_and_recompile(SPVFuncImplAppGLAtomic64);
+					std::string exp = join("spvAtomic64Read((", appgl_rmw_volatile, appgl_rmw_space, " atomic_uint*)",
+					                       to_enclosed_pointer_expression(ptr), ")");
+					if (appgl_load_type.basetype == SPIRType::Int64)
+						exp = join("as_type<long>(", exp, ")");
 					emit_op(ops[0], id, exp, false);
 					flush_all_atomic_capable_variables();
 				}
@@ -17942,6 +18167,10 @@ void CompilerMSL::emit_atomic_func_op(uint32_t result_type, uint32_t result_id, 
 	if (appgl_emit_float_atomic(result_type, result_id, opcode, obj, op1, op2, use_native_image_atomic))
 		return;
 
+	// [appgl-local] See appgl_emit_atomic64.
+	if (appgl_emit_atomic64(result_type, result_id, opcode, obj, op1, op2))
+		return;
+
 	if (type.width == 64)
 		SPIRV_CROSS_THROW("MSL currently does not support 64-bit atomics.");
 
@@ -18412,6 +18641,148 @@ void CompilerMSL::appgl_note_atomic_float_buffer_pointer(uint32_t ptr)
 	                          (var->storage == StorageClassUniform && has_decoration(var_type.self, DecorationBufferBlock));
 	if (buffer_block)
 		appgl_atomic_float_buffer_vars.insert(var->self);
+}
+
+// [appgl-local] appgl_atomic64_lock: record a 64-bit integer atomic's pointer operand when it addresses threadgroup or
+// buffer memory (an image's 64-bit atomic is left to the refusal), and the storage-buffer variable behind it.
+void CompilerMSL::appgl_note_atomic64(uint32_t ptr, uint32_t ptr_type_id)
+{
+	auto &ptr_type = get<SPIRType>(ptr_type_id);
+	if (!ptr_type.pointer)
+		return;
+	auto &type = get<SPIRType>(ptr_type.parent_type);
+	if (type.width != 64 || (type.basetype != SPIRType::Int64 && type.basetype != SPIRType::UInt64) ||
+	    type.vecsize != 1 || type.columns != 1 || !type.array.empty())
+		return;
+	switch (ptr_type.storage)
+	{
+	case StorageClassWorkgroup:
+		appgl_atomic64_workgroup = true;
+		appgl_atomic64_pointers.insert(ptr);
+		break;
+	case StorageClassStorageBuffer:
+	case StorageClassUniform:
+	case StorageClassPhysicalStorageBuffer:
+	{
+		appgl_atomic64_pointers.insert(ptr);
+		auto *var = maybe_get_backing_variable(ptr);
+		if (var)
+			appgl_atomic64_buffer_vars.insert(var->self);
+		break;
+	}
+	default:
+		break;
+	}
+}
+
+// [appgl-local] An atomic memory function on a 64-bit integer in threadgroup or buffer memory (appgl_atomic64_lock):
+// a call of spvAtomic64Locked (the table appgl_atomic64) with the value's two words, the lock (the threadgroup's
+// lock word, or the lock table's word for the value's address) and the operation; the old value it returns is the
+// result. A store discards it. Returns false, emitting nothing, for every other atomic.
+bool CompilerMSL::appgl_emit_atomic64(uint32_t result_type, uint32_t result_id, Op opcode, uint32_t obj, uint32_t op1,
+                                      uint32_t op2)
+{
+	if (!msl_options.appgl_atomic64_lock || appgl_atomic64_pointers.count(obj) == 0 || !appgl_atomic64_table_id)
+		return false;
+	auto &ptr_type = expression_type(obj);
+	auto &type = get_pointee_type(ptr_type);
+	if (type.width != 64 || (type.basetype != SPIRType::Int64 && type.basetype != SPIRType::UInt64) ||
+	    type.vecsize != 1)
+		return false;
+	const bool workgroup = ptr_type.storage == StorageClassWorkgroup;
+	if (workgroup && !appgl_atomic64_lock_id)
+		return false;
+	uint32_t code = 0;
+	switch (opcode)
+	{
+	case OpAtomicIAdd:
+	case OpAtomicIIncrement:
+		code = 0;
+		break;
+	case OpAtomicISub:
+	case OpAtomicIDecrement:
+		code = 1;
+		break;
+	case OpAtomicSMin:
+		code = 2;
+		break;
+	case OpAtomicUMin:
+		code = 3;
+		break;
+	case OpAtomicSMax:
+		code = 4;
+		break;
+	case OpAtomicUMax:
+		code = 5;
+		break;
+	case OpAtomicAnd:
+		code = 6;
+		break;
+	case OpAtomicOr:
+		code = 7;
+		break;
+	case OpAtomicXor:
+		code = 8;
+		break;
+	case OpAtomicExchange:
+	case OpAtomicStore:
+		code = 9;
+		break;
+	case OpAtomicCompareExchange:
+		code = 10;
+		break;
+	case OpAtomicLoad:
+		code = 11;
+		break;
+	default:
+		return false;
+	}
+	add_spv_func_and_recompile(SPVFuncImplAppGLAtomic64);
+
+	auto *var = maybe_get_backing_variable(obj);
+	string space;
+	if (var && ptr_type.storage != StorageClassPhysicalStorageBuffer)
+		space = get_variable_address_space(*var);
+	else
+		space = workgroup ? "threadgroup" : "device";
+	// The value's words are reached through a volatile pointer (see appgl_atomic64), unless the space has it already.
+	const char *volatile_words = space.compare(0, 9, "volatile ") == 0 ? "" : "volatile ";
+	string words = join("(", volatile_words, space, " atomic_uint*)", to_enclosed_pointer_expression(obj));
+	string table = join("(device atomic_uint*)", to_name(appgl_atomic64_table_id));
+	string lock = workgroup ? join("(threadgroup atomic_uint*)&", to_name(appgl_atomic64_lock_id)) :
+	                          join("spvAtomic64LockOf(", table, ", ", words, ")");
+	// The operands as 64-bit words: the value (the new value of a compare-exchange) and the comparator.
+	string a = "0ul";
+	string b = "0ul";
+	if (opcode == OpAtomicIIncrement || opcode == OpAtomicIDecrement)
+		a = "1ul";
+	else if (opcode == OpAtomicCompareExchange)
+	{
+		a = join("as_type<ulong>(", to_unpacked_expression(op2), ")");
+		b = join("as_type<ulong>(", to_unpacked_expression(op1), ")");
+	}
+	else if (opcode != OpAtomicLoad && op1 != 0)
+		a = join("as_type<ulong>(", to_unpacked_expression(op1), ")");
+	string exp = join("spvAtomic64Locked(", lock, ", ", words, ", ", code, "u, ", a, ", ", b, ", ", table, ")");
+	if (opcode == OpAtomicStore)
+	{
+		// A helper invocation makes no update (the discard checks of a fragment stage).
+		if (needs_frag_discard_checks() && !workgroup)
+			statement("if (!", builtin_to_glsl(BuiltInHelperInvocation, StorageClassInput), ") { ", exp, "; }");
+		else
+			statement(exp, ";");
+	}
+	else
+	{
+		if (type.basetype == SPIRType::Int64)
+			exp = join("as_type<long>(", exp, ")");
+		if (needs_frag_discard_checks() && !workgroup)
+			exp = join("(!", builtin_to_glsl(BuiltInHelperInvocation, StorageClassInput), " ? ", exp, " : ",
+			           type_to_glsl(get<SPIRType>(result_type)), "{})");
+		emit_op(result_type, result_id, exp, false);
+	}
+	flush_all_atomic_capable_variables();
+	return true;
 }
 
 // Metal only supports relaxed memory order for now
@@ -24134,6 +24505,11 @@ string CompilerMSL::argument_decl(const SPIRFunction::Parameter &arg)
 	auto &var_type = get<SPIRType>(arg.type);
 	StorageClass type_storage = var_type.storage;
 
+	// [appgl-local] The lock table of the 64-bit atomics (appgl_atomic64_lock) reaches a function that makes one as
+	// the pointer the entry point receives.
+	if (appgl_atomic64_table_id != 0 && arg.alias_global_variable && var.basevariable == appgl_atomic64_table_id)
+		return join("device uint* ", to_expression(var.basevariable));
+
 	// Physical pointer types are passed by pointer, not reference.
 	auto &data_type = get_variable_data_type(var);
 	bool passed_by_value = arg.alias_global_variable ? false : is_physical_or_buffer_pointer(var_type);
@@ -28119,6 +28495,47 @@ bool CompilerMSL::OpCodePreprocessor::handle(Op opcode, const uint32_t *args, ui
 	{
 		self.spv_function_implementations.insert(spv_func);
 		suppress_missing_prototypes = true;
+	}
+
+	// [appgl-local] appgl_atomic64_lock: note each atomic on a 64-bit integer in threadgroup or buffer memory.
+	if (self.msl_options.appgl_atomic64_lock)
+	{
+		uint32_t appgl_ptr = 0;
+		switch (opcode)
+		{
+		case OpAtomicStore:
+			appgl_ptr = args[0];
+			break;
+		case OpAtomicLoad:
+		case OpAtomicExchange:
+		case OpAtomicCompareExchange:
+		case OpAtomicIIncrement:
+		case OpAtomicIDecrement:
+		case OpAtomicIAdd:
+		case OpAtomicISub:
+		case OpAtomicSMin:
+		case OpAtomicUMin:
+		case OpAtomicSMax:
+		case OpAtomicUMax:
+		case OpAtomicAnd:
+		case OpAtomicOr:
+		case OpAtomicXor:
+			appgl_ptr = args[2];
+			break;
+		default:
+			break;
+		}
+		if (appgl_ptr != 0 && image_pointers_emulated.count(appgl_ptr) == 0)
+		{
+			uint32_t appgl_ptr_type = 0;
+			auto appgl_itr = result_types.find(appgl_ptr);
+			if (appgl_itr != result_types.end())
+				appgl_ptr_type = appgl_itr->second;
+			else if (auto *appgl_var = self.maybe_get<SPIRVariable>(appgl_ptr))
+				appgl_ptr_type = appgl_var->basetype;
+			if (appgl_ptr_type != 0)
+				self.appgl_note_atomic64(appgl_ptr, appgl_ptr_type);
+		}
 	}
 
 	switch (opcode)

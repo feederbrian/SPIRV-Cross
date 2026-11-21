@@ -666,6 +666,8 @@ struct CLIArguments
 	bool msl_multi_patch_workgroup = false;
 	bool msl_vertex_for_tessellation = false;
 	bool msl_appgl_fp64_emulation = false;
+	bool msl_appgl_atomic64_lock = false;
+	uint32_t msl_appgl_atomic64_lock_buffer_index = 30;
 	bool msl_tess_evaluation_as_compute = false;
 	uint32_t msl_tese_input_patch_vertices = 0;
 	bool msl_geometry_shader_as_mesh = false;
@@ -965,6 +967,7 @@ static void print_help_msl()
 	                "\t[--msl-vertex-for-tessellation]:\n\t\tWhen handling a vertex shader, marks it as one that will be used with a new-style tessellation control shader.\n"
 	                "\t\tThe vertex shader is output to MSL as a compute kernel which outputs vertices to the buffer in the order they are received, rather than in index order as with --msl-capture-output normally.\n"
 	                "\t[--msl-appgl-fp64-emulation]:\n\t\t[AppGL fork] Lower SPIR-V FP64 values to AppGL df64 uint2 transport helpers instead of emitting native MSL double types.\n"
+	                "\t[--msl-appgl-atomic64-lock <buffer index>]:\n\t\t[AppGL fork] Make the atomic memory functions on 64-bit integers under a lock word; the lock table of buffer memory is bound at the buffer index.\n"
 	                "\t[--msl-tess-evaluation-as-compute]:\n\t\t[AppGL fork] Emit the tessellation evaluation shader as a compute kernel that writes its output to a host-supplied capture buffer instead of as a `[[patch(...)]] vertex` function.\n"
 	                "\t\tEnables transform-feedback capture of TES output. Pair with --msl-tese-input-patch-vertices to set the per-patch input stride.\n"
 	                "\t[--msl-tese-input-patch-vertices <count>]:\n\t\t[AppGL fork] Override the per-patch input vertex count used when computing `gl_in = &spvIn[gl_PrimitiveID * count]` in TES-as-compute mode.\n"
@@ -1335,6 +1338,8 @@ static string compile_iteration(const CLIArguments &args, std::vector<uint32_t> 
 		msl_opts.multi_patch_workgroup = args.msl_multi_patch_workgroup;
 		msl_opts.vertex_for_tessellation = args.msl_vertex_for_tessellation;
 		msl_opts.appgl_fp64_emulation = args.msl_appgl_fp64_emulation;
+		msl_opts.appgl_atomic64_lock = args.msl_appgl_atomic64_lock;
+		msl_opts.appgl_atomic64_lock_buffer_index = args.msl_appgl_atomic64_lock_buffer_index;
 		msl_opts.tess_evaluation_as_compute = args.msl_tess_evaluation_as_compute;
 		msl_opts.tese_input_patch_vertices = args.msl_tese_input_patch_vertices;
 		msl_opts.geometry_shader_as_mesh = args.msl_geometry_shader_as_mesh;
@@ -1979,6 +1984,10 @@ static int main_inner(int argc, char *argv[])
 	cbs.add("--msl-multi-patch-workgroup", [&args](CLIParser &) { args.msl_multi_patch_workgroup = true; });
 	cbs.add("--msl-vertex-for-tessellation", [&args](CLIParser &) { args.msl_vertex_for_tessellation = true; });
 	cbs.add("--msl-appgl-fp64-emulation", [&args](CLIParser &) { args.msl_appgl_fp64_emulation = true; });
+	cbs.add("--msl-appgl-atomic64-lock", [&args](CLIParser &parser) {
+		args.msl_appgl_atomic64_lock = true;
+		args.msl_appgl_atomic64_lock_buffer_index = parser.next_uint();
+	});
 	cbs.add("--msl-tess-evaluation-as-compute",
 	        [&args](CLIParser &) { args.msl_tess_evaluation_as_compute = true; });
 	cbs.add("--msl-tese-input-patch-vertices",
