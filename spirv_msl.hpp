@@ -538,6 +538,23 @@ public:
 		bool appgl_atomic64_lock = false;
 		uint32_t appgl_atomic64_lock_buffer_index = 30;
 
+		// AppGL fork: GLSL and SPIR-V leave the result of FMin, FMax and FClamp
+		// open when an operand is a NaN, and once the compiler folds a chain of
+		// Metal's min, max and clamp, or relies on their operands being numbers,
+		// it can return the NaN or a bound in place of the operand that is a
+		// number, in the precise:: forms too. When set, the instructions that can
+		// see a NaN return IEEE 754's minNum and maxNum (the operand that is a
+		// number; clamp is maxNum then minNum): every NMin, NMax and NClamp, which
+		// SPIR-V defines that way; every 32-bit float FMin, FMax and FClamp of a
+		// module that tests a value for NaN or infinity; and every one an operand
+		// of which the module can make a NaN itself, a value computed in its data
+		// flow from an operation that can return NaN for finite operands (a
+		// quotient or remainder, a square root, logarithm, power, arc sine or
+		// cosine, inverse hyperbolic cosine or tangent, a matrix inverse, a
+		// normalize) or from a NaN constant. A value the module reads from outside
+		// it is taken as a number. Half and double forms are unchanged.
+		bool appgl_nan_exact_min_max = false;
+
 		// AppGL fork addition (phase-3B-metal-tess-TF): when set, a
 		// tessellation evaluation shader is translated as a compute
 		// kernel rather than a `[[patch(...)]] vertex` function.
@@ -1229,6 +1246,9 @@ protected:
 		SPVFuncImplPackSnorm4x8, // [appgl-local]
 		SPVFuncImplPackUnorm2x16, // [appgl-local]
 		SPVFuncImplPackSnorm2x16, // [appgl-local]
+		SPVFuncImplMinNum, // [appgl-local] appgl_nan_exact_min_max
+		SPVFuncImplMaxNum, // [appgl-local]
+		SPVFuncImplClampNum, // [appgl-local]
 		SPVFuncImplArrayCopy,
 		SPVFuncImplArrayCopyMultidim,
 		SPVFuncImplArrayCopyExtendedSrc,
@@ -1879,6 +1899,10 @@ protected:
 	uint32_t appgl_atomic64_lock_id = 0;
 	uint32_t appgl_atomic64_table_id = 0;
 	void appgl_note_atomic64(uint32_t ptr, uint32_t ptr_type_id);
+	// [appgl-local] appgl_nan_exact_min_max: the result ids of the float min, max and clamp instructions emitted as
+	// spvMinNum, spvMaxNum and spvClampNum.
+	std::unordered_set<uint32_t> appgl_nan_exact_ids;
+	void appgl_analyze_nan_exact_min_max();
 	std::unordered_map<uint32_t, uint32_t> fragment_output_components;
 	std::unordered_map<uint32_t, uint32_t> builtin_to_automatic_input_location;
 	std::unordered_map<uint32_t, uint32_t> builtin_to_automatic_output_location;
