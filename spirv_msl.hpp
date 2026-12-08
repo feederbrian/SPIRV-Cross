@@ -1369,6 +1369,8 @@ protected:
 		SPVFuncImplMeshOwnerArray,
 		// [appgl-local] The atomic memory functions on a 32-bit float made of the 32-bit unsigned atomics.
 		SPVFuncImplAppGLAtomicFloat,
+		// [appgl-local] A float add in device memory made once for the invocations of a SIMD group.
+		SPVFuncImplAppGLAtomicFloatAddSimdGroup,
 		// [appgl-local] The atomic memory functions on 64-bit integers under a lock word.
 		SPVFuncImplAppGLAtomic64,
 	};
@@ -1741,6 +1743,9 @@ protected:
 	// [appgl-local] A 32-bit float atomic lowered onto 32-bit unsigned atomics; false when it emitted nothing.
 	bool appgl_emit_float_atomic(uint32_t result_type, uint32_t result_id, Op opcode, uint32_t obj, uint32_t op1,
 	                             uint32_t op2, bool use_native_image_atomic);
+	// [appgl-local] True for a float add in device memory that appgl_emit_float_atomic makes once for the invocations
+	// of a SIMD group (spvAtomicFloatAddSimdGroup).
+	bool appgl_float_add_by_simd_group(uint32_t obj);
 	// [appgl-local] A 64-bit integer atomic made under a lock word (appgl_atomic64_lock); false when it emitted nothing.
 	bool appgl_emit_atomic64(uint32_t result_type, uint32_t result_id, Op opcode, uint32_t obj, uint32_t op1,
 	                         uint32_t op2);
@@ -1888,6 +1893,9 @@ protected:
 	// [appgl-local] those of them that an atomic on a 32-bit float updates: a plain 32-bit
 	// float load from one of them is emitted the same way, on the word's bits.
 	std::unordered_set<uint32_t> appgl_atomic_float_buffer_vars;
+	// [appgl-local] access chains into a storage buffer whose every index is a constant: the address they name is the
+	// same in every invocation (appgl_float_add_by_simd_group).
+	std::unordered_set<uint32_t> appgl_constant_buffer_chains;
 	void appgl_note_atomic_buffer_pointer(uint32_t ptr);
 	void appgl_note_atomic_float_buffer_pointer(uint32_t ptr);
 	// [appgl-local] appgl_atomic64_lock: the pointer operands of the module's 64-bit integer atomics on threadgroup or
