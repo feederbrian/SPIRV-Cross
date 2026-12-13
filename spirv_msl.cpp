@@ -29983,6 +29983,12 @@ void CompilerMSL::cast_from_variable_load(uint32_t source_id, std::string &expr,
 	case BuiltInBaseInstance:
 	case BuiltInBaseVertex:
 	case BuiltInSampleMask:
+	// [appgl-local] Declared uint (builtin_type_decl) while GLSL makes them int: a load of one into an int expression
+	// is cast like the built-ins above, so a signed min, max or clamp compiles and a signed comparison or division
+	// reads the signed value.
+	case BuiltInSampleId:
+	case BuiltInInvocationId:
+	case BuiltInPatchVertices:
 		expected_type = SPIRType::UInt;
 		expected_width = 32;
 		break;
