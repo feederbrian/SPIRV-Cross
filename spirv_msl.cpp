@@ -2976,14 +2976,16 @@ void CompilerMSL::extract_global_variables_from_function(uint32_t func_id, std::
 				break;
 			}
 
-			if (needs_manual_helper_invocation_updates() && b.terminator == SPIRBlock::Kill &&
-			    needs_helper_invocation)
-				added_arg_ids.insert(builtin_helper_invocation_id);
-
 			// TODO: Add all other operations which can affect memory.
 			// We should consider a more unified system here to reduce boiler-plate.
 			// This kind of analysis is done in several places ...
 		}
+
+		// [appgl-local] A block that ends in a discard sets the helper-invocation flag, so the function takes the
+		// flag as an argument whether or not the block holds another instruction: a block of the discard alone makes
+		// no pass of the loop above, and the flag was then assigned in a function that never declared it.
+		if (needs_manual_helper_invocation_updates() && b.terminator == SPIRBlock::Kill && needs_helper_invocation)
+			added_arg_ids.insert(builtin_helper_invocation_id);
 
 		if (b.terminator == SPIRBlock::EmitMeshTasks && builtin_task_grid_id != 0)
 		{
